@@ -19,3 +19,11 @@ build/
 *.db
 *.db-wal
 *.db-shm
+
+# Python
+__pycache__/
+*.pyc
+
+# Evaluation outputs (regenerate with scripts/metrics.py / experiment.py)
+/metrics.csv
+/metrics.svg
