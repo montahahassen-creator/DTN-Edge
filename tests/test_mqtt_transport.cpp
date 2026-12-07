@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -218,6 +219,30 @@ bool test_unreachable() {
     return !manager.send_and_wait_ack(make_message());
 }
 
+bool test_connect_timeout() {
+    // 192.0.2.0/24 is reserved for documentation (RFC 5737) and should be
+    // blackholed. The connection attempt must be bounded by the 1 s timeout,
+    // not the kernel's multi-minute TCP timeout.
+    MqttManager manager("192.0.2.1", 9, "dtn/edge/messages", "timeout", 60, 1);
+
+    const auto started = std::chrono::steady_clock::now();
+    const bool ok = manager.send_and_wait_ack(make_message());
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started
+    ).count();
+
+    if (ok) {
+        std::cerr << "FAIL: blackholed broker reported success" << std::endl;
+        return false;
+    }
+    if (elapsed > 5000) {
+        std::cerr << "FAIL: connect was not bounded (" << elapsed << " ms)"
+                  << std::endl;
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -231,6 +256,10 @@ int main() {
     }
     if (!test_unreachable()) {
         std::cerr << "FAIL: broker injoignable accepte" << std::endl;
+        return 1;
+    }
+    if (!test_connect_timeout()) {
+        std::cerr << "FAIL: timeout de connexion MQTT" << std::endl;
         return 1;
     }
 

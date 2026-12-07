@@ -195,6 +195,11 @@ public:
         return status_calls_.load();
     }
 
+    void set_status_override(std::string status) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        status_override_ = std::move(status);
+    }
+
 private:
     void serve() {
         const int server = ::socket(AF_UNIX, SOCK_STREAM, 0);
@@ -354,10 +359,18 @@ private:
             }
 
             const int calls = status_calls_.fetch_add(1) + 1;
-            const std::string status =
-                (sent_after_status_calls_ > 0 && calls < sent_after_status_calls_)
+
+            std::string override_status;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                override_status = status_override_;
+            }
+
+            const std::string status = !override_status.empty()
+                ? override_status
+                : ((sent_after_status_calls_ > 0 && calls < sent_after_status_calls_)
                     ? "PENDING"
-                    : "SENT";
+                    : "SENT");
 
             return "DTN/2 {\"ok\":true,\"id\":\"" + json_escape(id)
                  + "\",\"status\":\"" + status + "\",\"retry_count\":"
@@ -374,13 +387,18 @@ private:
 
         if (command == "stats") {
             long long pending = 0;
+            long long delivered = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 pending = static_cast<long long>(records_.size());
+                if (status_override_ == "DELIVERED") {
+                    delivered = pending;
+                }
             }
             return "DTN/2 {\"ok\":true,\"total\":" + std::to_string(pending)
                  + ",\"pending\":" + std::to_string(pending)
-                 + ",\"sent\":0,\"failed\":0,\"retries\":0}";
+                 + ",\"sent\":0,\"delivered\":" + std::to_string(delivered)
+                 + ",\"failed\":0,\"retries\":0}";
         }
 
         return "DTN/2 {\"ok\":false,\"error\":\"unknown_command\"}";
@@ -403,6 +421,7 @@ private:
     bool ready_{false};
     std::string last_request_;
     std::map<std::string, Record> records_;
+    std::string status_override_;
 };
 
 std::string next_socket_path(int index) {
@@ -620,6 +639,31 @@ bool test_health_and_stats() {
     return true;
 }
 
+bool test_delivered_state() {
+    const auto path = next_socket_path(15);
+    FakeDaemon daemon(path);
+    daemon.set_status_override("DELIVERED");
+    daemon.start();
+
+    dtn::Client client(config_for(path));
+    const auto submitted = client.submit("acknowledged");
+    CHECK_RESULT(submitted);
+
+    const auto status = client.status(submitted.submission);
+    CHECK(status.error == dtn::ErrorCode::Ok);
+    CHECK(status.status.state == dtn::MessageState::Delivered);
+
+    dtn::MessageState state = dtn::MessageState::Unknown;
+    CHECK(client.wait_for_delivery(submitted.submission, 500ms, &state)
+          == dtn::ErrorCode::Ok);
+    CHECK(state == dtn::MessageState::Delivered);
+
+    const auto stats = client.stats();
+    CHECK(stats.error == dtn::ErrorCode::Ok);
+    CHECK(stats.stats.delivered == 1);
+    return true;
+}
+
 bool test_health_unreachable() {
     const auto path = next_socket_path(11);
     dtn::Client client(config_for(path));
@@ -698,6 +742,7 @@ int main() {
     ok = test_wait_pending_then_sent() && ok;
     ok = test_delivery_callback() && ok;
     ok = test_health_and_stats() && ok;
+    ok = test_delivered_state() && ok;
     ok = test_health_unreachable() && ok;
     ok = test_config_and_protocol_mirror() && ok;
     ok = test_flat_api() && ok;

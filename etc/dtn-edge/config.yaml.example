@@ -1,0 +1,102 @@
+# DTN-Edge daemon configuration.
+#
+# Default location: /etc/dtn-edge/config.yaml
+# Validate with:     dtn_edge --check-config --config /etc/dtn-edge/config.yaml
+#
+# Everything here can be overridden by DTN_EDGE_* environment variables for
+# development and tests. Unknown keys are rejected so typos cannot silently
+# change behaviour.
+
+socket:
+  # The daemon creates the parent directory if it does not exist.
+  path: /run/dtn-edge/dtn.sock
+  # Restrict access to the service group. 0660 is the recommended production
+  # value; 0600 restricts the socket to the daemon user only.
+  mode: "0660"
+  max_clients: 64
+  # A client that sends nothing for this long is disconnected. Slow clients
+  # never block other clients: acquisition is a single non-blocking epoll loop.
+  idle_timeout_ms: 5000
+  # Maximum request line and queued response sizes (bytes).
+  max_line_bytes: 2097152
+  max_output_bytes: 1048576
+  backlog: 64
+  # Optional uid allow-list enforced with SO_PEERCRED. Empty means any local
+  # process that can open the socket.
+  # allowed_uids:
+  #   - 1000
+
+storage:
+  path: /var/lib/dtn-edge/spool.db
+  # Automatic retention of terminal rows. Zero disables a category.
+  # PENDING work is never deleted, regardless of these values.
+  retention_success_seconds: 604800   # SENT and DELIVERED: 7 days
+  retention_failed_seconds: 2592000   # FAILED (dead letters): 30 days
+  prune_interval_seconds: 300
+  vacuum_on_prune: false
+
+retry:
+  # Total send attempts before a message becomes FAILED.
+  max_attempts: 10
+  # Delay before attempt N is initial * 2^(N-1), capped at max, plus optional
+  # jitter. The schedule is stored per message (next_attempt_at), so one
+  # failing message never delays fresh work.
+  initial_backoff_ms: 2000
+  max_backoff_ms: 60000
+  jitter: 0.1
+
+# Transport priority. Only enabled transports that appear in this list are
+# used. The first transport that returns a valid ACK wins.
+transports:
+  - mqtt
+  - http
+  - tcp
+
+mqtt:
+  enabled: true
+  host: broker.example.net
+  port: 8883
+  topic: dtn/edge/messages
+  # Leave empty to generate a process-unique id.
+  client_id: ""
+  username: ""
+  password: ""
+  keep_alive_seconds: 60
+  timeout_seconds: 3
+  tls:
+    # Certificate chain verification is always on when TLS is enabled.
+    enabled: true
+    # Empty uses the system trust store.
+    ca_file: ""
+    # Optional mutual TLS.
+    cert_file: ""
+    key_file: ""
+    verify_hostname: true
+
+http:
+  enabled: true
+  host: relay.example.net
+  port: 8443
+  endpoint: /messages
+  timeout_seconds: 3
+  username: ""
+  password: ""
+  tls:
+    enabled: true
+    ca_file: ""
+    cert_file: ""
+    key_file: ""
+    verify_hostname: true
+
+tcp:
+  # Raw TCP has no transport encryption in this version. Use it only on a
+  # trusted network or tunnel it; prefer MQTT/HTTP with TLS.
+  enabled: false
+  host: 127.0.0.1
+  port: 9000
+  timeout_seconds: 3
+
+log:
+  # error, warn, info, debug. stderr is captured by journald under systemd.
+  level: info
+  output: stderr

@@ -22,6 +22,14 @@ enum class AckOutcome {
     Error,
 };
 
+// Résultat de la reprise d'un message FAILED.
+enum class RequeueOutcome {
+    Requeued,  // FAILED -> PENDING
+    NotFound,  // identifiant inconnu
+    NotFailed, // le message n'était pas FAILED
+    Error,
+};
+
 // Résultat de la purge des messages terminaux.
 struct PruneResult {
     bool ok{true};
@@ -61,11 +69,17 @@ public:
     //     Utilisé par le protocole v2 pour rendre les soumissions idempotentes.
     InsertOutcome insert_unique(const Message& m);
 
-    // 2. Récupère une liste de messages en attente ("PENDING") triés par priorité
+    // 2. Récupère les messages PENDING éligibles (next_attempt_at <= now),
+    //    triés par priorité décroissante, puis anti-famine, puis date.
+    //    next_attempt_at est un horodatage Unix en millisecondes.
     std::vector<Message> pending(int limit = 10);
 
     // 2b. Récupère un message par identifiant (utilisé par "status").
     bool get(const std::string& id, Message& out);
+
+    // 2c. Millisecondes avant le prochain message PENDING éligible.
+    //     Retourne -1 si la file est vide, 0 si un message est déjà éligible.
+    int next_due_delay_ms();
 
     // 3. Met à jour le statut d'un message à "SENT" après réception de l'ACK
     bool mark_sent(const std::string& id);
@@ -74,13 +88,22 @@ public:
     //     Refuse un message qui n'a pas encore reçu d'ACK transport.
     AckOutcome acknowledge(const std::string& id);
 
-    // 4. Incrémente le compteur d'échecs et enregistre l'erreur réseau
+    // 4. Incrémente le compteur d'échecs et enregistre l'erreur réseau.
+    //    La surcharge sans délai programme une nouvelle tentative immédiate.
     bool mark_retry(const std::string& id, const std::string& error);
+    bool mark_retry(const std::string& id,
+                    const std::string& error,
+                    int delay_ms);
 
     // 5. Marque définitivement un message en échec (plafond de tentatives atteint)
     bool mark_failed(const std::string& id, const std::string& error);
 
-    // 5b. Purge les messages terminaux plus anciens que les durées données.
+    // 5b. Inspection et reprise des messages FAILED.
+    std::vector<Message> failures(int limit = 100);
+    RequeueOutcome requeue(const std::string& id);
+    long long requeue_all();
+
+    // 5c. Purge les messages terminaux plus anciens que les durées données.
     //     Les messages PENDING ne sont jamais supprimés. `success_age`
     //     s'applique à SENT et DELIVERED, `failed_age` à FAILED. Une durée
     //     nulle ou négative désactive la purge de cette catégorie.
@@ -100,4 +123,8 @@ private:
 
     // Méthode interne pour exécuter une requête SQL simple (ex: CREATE TABLE)
     bool exec(const char* sql);
+
+    // Migration : ajoute une colonne si une base existante ne l'a pas encore.
+    bool ensure_column(const char* name, const char* definition);
+    bool column_exists(const char* name);
 };

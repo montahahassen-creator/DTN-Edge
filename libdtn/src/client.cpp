@@ -420,14 +420,32 @@ bool json_get_int64(const std::string& json,
         return false;
     }
 
-    long long value = 0;
+    // Reject oversized numeric fields instead of overflowing a signed
+    // accumulator (undefined behaviour) when a daemon replies with junk.
+    const unsigned long long limit = negative
+        ? static_cast<unsigned long long>(LLONG_MAX) + 1ULL
+        : static_cast<unsigned long long>(LLONG_MAX);
+
+    unsigned long long value = 0;
     while (pos < json.size() &&
            std::isdigit(static_cast<unsigned char>(json[pos]))) {
-        value = value * 10 + (json[pos] - '0');
+        const unsigned int digit =
+            static_cast<unsigned int>(json[pos] - '0');
+        if (value > (limit - digit) / 10ULL) {
+            return false;
+        }
+        value = value * 10ULL + digit;
         ++pos;
     }
 
-    out = negative ? -value : value;
+    if (negative) {
+        out = (value == static_cast<unsigned long long>(LLONG_MAX) + 1ULL)
+            ? LLONG_MIN
+            : -static_cast<long long>(value);
+    }
+    else {
+        out = static_cast<long long>(value);
+    }
     return true;
 }
 
@@ -526,6 +544,9 @@ MessageState parse_state(const std::string& value) {
     }
     if (value == "SENT") {
         return MessageState::Sent;
+    }
+    if (value == "DELIVERED") {
+        return MessageState::Delivered;
     }
     if (value == "FAILED") {
         return MessageState::Failed;
@@ -674,6 +695,7 @@ struct Client::Impl {
                 }
 
                 const bool final = result.status.state == MessageState::Sent
+                                || result.status.state == MessageState::Delivered
                                 || result.status.state == MessageState::Failed;
 
                 DeliveryCallback current;
@@ -955,6 +977,7 @@ StatsResult Client::stats(std::chrono::milliseconds timeout) {
     json_get_int64(body, "total", result.stats.total);
     json_get_int64(body, "pending", result.stats.pending);
     json_get_int64(body, "sent", result.stats.sent);
+    json_get_int64(body, "delivered", result.stats.delivered);
     json_get_int64(body, "failed", result.stats.failed);
     json_get_int64(body, "retries", result.stats.retries);
     result.error = ErrorCode::Ok;
@@ -975,6 +998,7 @@ ErrorCode Client::wait_for_delivery(const Submission& submission,
             return result.error;
         }
         if (result.status.state == MessageState::Sent
+            || result.status.state == MessageState::Delivered
             || result.status.state == MessageState::Failed) {
             if (final_state != nullptr) {
                 *final_state = result.status.state;

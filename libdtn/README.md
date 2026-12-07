@@ -4,6 +4,9 @@
 An application includes one header, links the `dtn` static library, and never
 needs to know about SQLite, forwarding, or the upstream protocol.
 
+> **Full API reference:** every function, type, error code, and behaviour is
+> documented in [`../DOCUMENTATION.md`](../DOCUMENTATION.md).
+
 ```cpp
 #include <dtn/client.hpp>
 
@@ -99,11 +102,11 @@ of reporting a false success. A v2 error maps to `InvalidArgument`, `Storage`,
 | Operation | Status | Notes |
 | --- | --- | --- |
 | `submit(payload, options)` | Implemented | Sends `client_id` (idempotency key) and `priority`; reports `duplicate`. |
-| `status(submission)` | Implemented | Queries `{"cmd":"status"}`; returns `PENDING`/`SENT`/`FAILED`, retries, last error. |
+| `status(submission)` | Implemented | Queries `{"cmd":"status"}`; returns `PENDING`/`SENT`/`DELIVERED`/`FAILED`, retries, last error. |
 | `health(timeout)` | Implemented | Reports daemon reachability, SQLite health, and configured links. |
-| `stats(timeout)` | Implemented | Aggregated spool counters (`total`, `pending`, `sent`, `failed`, `retries`). |
-| `wait_for_delivery(submission, timeout)` | Implemented | Polls `status()` until `SENT`/`FAILED` or timeout. |
-| `set_delivery_callback(callback, interval)` | Implemented | A background thread polls tracked submissions and invokes the callback once on a final state. |
+| `stats(timeout)` | Implemented | Aggregated spool counters (`total`, `pending`, `sent`, `delivered`, `failed`, `retries`). |
+| `wait_for_delivery(submission, timeout)` | Implemented | Polls `status()` until `SENT`/`DELIVERED`/`FAILED` or timeout. |
+| `set_delivery_callback(callback, interval)` | Implemented | A background thread polls tracked submissions and invokes the callback once on a final state (`SENT`, `DELIVERED`, or `FAILED`). |
 | `upstream_protocol()` | Implemented | Mirrors the first entry of `DTN_EDGE_PROTOCOLS`, then `DTN_EDGE_PROTOCOL` (default `mqtt`). The app never selects or speaks the protocol. |
 
 ### Error codes

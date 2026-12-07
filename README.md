@@ -18,7 +18,7 @@ The project is split into two deliverables:
 ```
   application                dtn_edge daemon                     upstream
  +-------------+         +--------------------------+        +-------------+
- |  libdtn     |  Unix   | DataAcquisition          |        |  MQTT       |
+ |  libdtn     |  Unix   | DataAcquisition (epoll)  |        |  MQTT       |
  |  (in-process| socket  |      |                   |  MQTT  |  broker     |
  |   C++ API)  |-------->|      v                   |------->|             |
  +-------------+         | MessageManager           |        +-------------+
@@ -27,9 +27,10 @@ The project is split into two deliverables:
                          | Storage (SQLite, WAL)    |------->|  server     |
                          |      |                   |        +-------------+
                          |      v                   |        +-------------+
-                         | QueueManager             |  TCP   |  ACK server |
-                         |      |                   |------->|             |
-                         |      v                   |        +-------------+
+                         | Forwarder                |  TCP   |  ACK server |
+                         |  per-message backoff     |------->|             |
+                         |      |                   |        +-------------+
+                         |      v                   |
                          | TransportManager         |
                          |  mqtt -> http -> tcp     |
                          +--------------------------+
@@ -39,18 +40,31 @@ Data path:
 
 1. An application calls `dtn::Client::submit()` (or writes a line to the Unix
    socket directly).
-2. `DataAcquisition` reads one `\n`-terminated request per connection. Lines
-   starting with `DTN/2 ` are protocol-v2 commands; anything else is a v1
-   payload.
-3. `MessageManager` assigns an id + UTC timestamp (v2 can supply its own id)
-   and serialises JSON.
-4. `Storage` commits the message as `PENDING` in SQLite (WAL mode) and the
-   daemon replies `OK` / `DTN/2 {"ok":true,...}` **only after the commit**.
-   A repeated v2 id is deduplicated (`duplicate:true`).
-5. The forwarding loop pulls a batch, tries each transport in priority order,
-   and marks the message `SENT` on the first valid ACK.
-6. On failure the message stays `PENDING` with `retry_count + 1`; after
-   `DTN_EDGE_MAX_RETRIES` attempts it becomes `FAILED` (dead-letter).
+2. `DataAcquisition` runs a single non-blocking **epoll** loop. It accepts many
+   concurrent clients, keeps a per-client input/output buffer, handles partial
+   reads and writes, enforces idle/max-client/line/output limits, and enforces
+   an optional `SO_PEERCRED` uid allow-list. Protocol-v2 lines start with
+   `DTN/2 `; anything else is a v1 payload. A slow or idle client never blocks
+   the others.
+3. `MessageManager` assigns a collision-resistant id
+   (`<nonce>-<pid>-<monotonic>-<counter>`) + UTC timestamp (v2 can supply its
+   own id).
+4. `Storage` commits the message as `PENDING` in SQLite (WAL mode,
+   `synchronous=FULL`) and the daemon replies `OK` / `DTN/2 {"ok":true,...}`
+   **only after the commit**. A repeated v2 id is deduplicated
+   (`duplicate:true`).
+5. The forwarding loop pulls only due `PENDING` rows (priority, then fewest
+   retries, then oldest) and tries each transport in priority order. Each
+   message carries its own `next_attempt_at`, so one failing message never
+   delays fresh work.
+6. On failure the message stays `PENDING` with an exponential per-message
+   backoff (`initial_backoff_ms` doubling to `max_backoff_ms`, optional
+   jitter) and an appended `retry_history` entry. After `max_attempts` it
+   becomes `FAILED` (dead-letter) with a failure reason and timestamps.
+7. The consumer can confirm end-to-end delivery with the v2 `ack` command
+   (`SENT -> DELIVERED`). Operators can inspect `failures` and `requeue` them.
+   Automatic retention (`prune`) removes only terminal rows older than the
+   configured ages and never touches `PENDING` work.
 
 ---
 
@@ -58,13 +72,14 @@ Data path:
 
 | Module | Responsibility |
 | --- | --- |
-| `data_acquisition` | Unix-socket server, newline framing, 1 MiB limit, idle timeout, v1 `OK`/`ERROR` and v2 command dispatch |
-| `message_manager` | Message creation, ids, timestamps, JSON escaping |
-| `storage` | SQLite spool (WAL), `PENDING`/`SENT`/`FAILED`, retries, idempotent insert, stats, index, requeue |
-| `queue_manager` | Batch selection (priority, then fewest retries, then oldest) |
-| `network_manager` | Raw TCP transport (`ACK <id>`) |
-| `http_manager` | HTTP POST transport with strict JSON ACK validation |
-| `mqtt_manager` | Raw MQTT 3.1.1 transport (CONNECT/PUBLISH QoS1/PUBACK), no extra deps |
+| `config` | YAML-subset config parser, defaults, env overrides, validation, secret-free summary |
+| `log` | Thread-safe structured logger (error/warn/info/debug) to stderr/stdout/file |
+| `data_acquisition` | Non-blocking epoll Unix-socket server, per-client buffering, framing, idle/max-client/line limits, `SO_PEERCRED`, v1/v2 dispatch |
+| `message_manager` | Message creation, collision-resistant ids, timestamps, JSON escaping |
+| `storage` | SQLite spool (WAL, `synchronous=FULL`, one mutex), `PENDING`/`SENT`/`DELIVERED`/`FAILED`, due-time scheduling, retry history, idempotent insert, stats, application ACK, retention prune, failures/requeue, migration-safe columns |
+| `network_manager` | Raw TCP transport (`ACK <id>`) with bounded timeouts |
+| `http_manager` | HTTP POST transport with TLS verification, basic auth, strict JSON ACK validation, bounded response |
+| `mqtt_manager` | MQTT 3.1.1 transport (CONNECT/PUBLISH QoS1/PUBACK) with OpenSSL TLS, hostname/CA verification, optional mTLS, bounded connect/packet size |
 | `transport` | `ITransport` interface + priority-with-fallback `TransportManager` |
 | `libdtn` | Client API (`dtn::Client` + flat `dtn_*` calls), tests |
 
@@ -73,11 +88,11 @@ Data path:
 ## Build
 
 Dependencies for the daemon: **CMake ≥ 3.16**, a C++17 compiler, SQLite3,
-libcurl, pthreads.
+libcurl, OpenSSL, pthreads.
 
 ```sh
 # Debian/Ubuntu
-sudo apt install build-essential cmake libsqlite3-dev libcurl4-openssl-dev
+sudo apt install build-essential cmake libsqlite3-dev libcurl4-openssl-dev libssl-dev
 
 # Build everything from the repository root
 cmake -S . -B build
@@ -104,18 +119,46 @@ cmake --install build-lib --prefix /usr/local
 
 This installs `libdtn.a` and `include/dtn/client.hpp`.
 
+The complete client API reference (every method, type, error code, and
+behaviour) is in [`DOCUMENTATION.md`](DOCUMENTATION.md). The module and
+concurrency design is in [`ARCHITECTURE.md`](ARCHITECTURE.md), and the
+engineering features and correctness guarantees are summarised in
+[`FEATURES.md`](FEATURES.md).
+
 ---
 
 ## Run
 
 ```sh
-# default priority: mqtt, http, tcp
-./build/dtn_edge
-
-# choose a different order / single transport
+# Development: no config file, env/defaults, example config
+./build/dtn_edge --config etc/dtn-edge/config.yaml.example
 DTN_EDGE_PROTOCOLS=http,mqtt ./build/dtn_edge
 ./build/dtn_edge tcp
+./build/dtn_edge --check-config --config /etc/dtn-edge/config.yaml
+
+# Production: install binary, config, and systemd unit, then start it
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DDTN_INSTALL_SYSTEMD=ON
+cmake --build build -j
+sudo cmake --install build --prefix /usr
+sudo install -d -m 0750 -o dtn-edge -g dtn-edge /etc/dtn-edge
+sudo install -m 0640 -o root -g dtn-edge \
+    etc/dtn-edge/config.yaml.example /etc/dtn-edge/config.yaml
+sudo useradd --system --home /var/lib/dtn-edge --shell /usr/sbin/nologin \
+    dtn-edge 2>/dev/null || true
+sudo dtn_edge --check-config --config /etc/dtn-edge/config.yaml
+sudo systemctl daemon-reload
+sudo systemctl enable --now dtn-edge
 ```
+
+The systemd unit creates `/run/dtn-edge` and `/var/lib/dtn-edge`, runs as the
+`dtn-edge` user, and uses `Restart=on-failure`. Create that user (and the
+`/etc/dtn-edge/config.yaml` file) before enabling the unit; the snippet above
+does both.
+
+The daemon loads, in order: `--config PATH` (or `DTN_EDGE_CONFIG`), then
+`/etc/dtn-edge/config.yaml` if it exists, then `DTN_EDGE_*` environment
+overrides, then built-in development defaults. An explicit config path that
+cannot be read is a startup error; validation never silently falls back.
 
 Inject a message:
 
@@ -187,22 +230,55 @@ S: DTN/2 {"ok":true,"id":"reading-42","status":"PENDING","duplicate":false}
 
 C: DTN/2 {"cmd":"status","id":"reading-42"}
 S: DTN/2 {"ok":true,"id":"reading-42","status":"SENT","retry_count":0,
-          "priority":3,"last_error":""}
+          "priority":3,"created_at":"2026-12-07T10:00:00",
+          "next_attempt_at":0,"failed_at":0,"last_error":"","retry_history":""}
 
 C: DTN/2 {"cmd":"health"}
 S: DTN/2 {"ok":true,"storage":true,"links":["mqtt","http","tcp"],
-          "queue":{"total":1,"pending":0,"sent":1,"failed":0}}
+          "queue":{"total":1,"pending":0,"sent":1,"delivered":0,"failed":0}}
 
 C: DTN/2 {"cmd":"stats"}
-S: DTN/2 {"ok":true,"total":1,"pending":0,"sent":1,"failed":0,"retries":0}
+S: DTN/2 {"ok":true,"total":1,"pending":0,"sent":0,"delivered":1,"failed":0,
+          "retries":0}
+
+C: DTN/2 {"cmd":"ack","id":"reading-42"}
+S: DTN/2 {"ok":true,"id":"reading-42","status":"DELIVERED","duplicate":false}
+
+C: DTN/2 {"cmd":"failures","limit":100}
+S: DTN/2 {"ok":true,"failures":[{"id":"dead-1","status":"FAILED",
+          "retry_count":10,"failed_at":1765000000,"last_error":"...",
+          "retry_history":"..."}],"count":1}
+
+C: DTN/2 {"cmd":"requeue","id":"dead-1"}
+S: DTN/2 {"ok":true,"id":"dead-1","status":"PENDING"}
+
+C: DTN/2 {"cmd":"requeue","all":true}
+S: DTN/2 {"ok":true,"requeued":3}
+
+C: DTN/2 {"cmd":"prune","success_age":86400,"failed_age":604800}
+S: DTN/2 {"ok":true,"deleted":12,"sent":8,"delivered":4,"failed":0,
+          "vacuumed":false}
 ```
 
 - `submit` accepts a client-supplied `id`; inserting the same id again returns
   `duplicate:true` and leaves the stored message untouched.
-- `status` returns the persisted state (`PENDING`, `SENT`, `FAILED`).
+- `status` returns the persisted state (`PENDING`, `SENT`, `DELIVERED`,
+  `FAILED`), the retry count, the per-message `next_attempt_at` (epoch ms),
+  `failed_at`, `last_error`, and the newline-separated `retry_history`.
+- `ack` is the application/consumer ACK: it moves a `SENT` row to `DELIVERED`.
+  It is idempotent (`duplicate:true` when already delivered) and refuses a
+  message that has not received a transport ACK yet (`error:"not_sent"`).
+- `failures` lists dead-letter rows (`FAILED`), newest first, with failure
+  reasons and history for inspection.
+- `requeue` restores one `FAILED` id (or all with `all:true`) to `PENDING`
+  with a fresh retry budget. It refuses non-`FAILED` rows (`not_failed`).
+- `prune` deletes terminal rows older than the given age in seconds
+  (`success_age` for `SENT`/`DELIVERED`, `failed_age` for `FAILED`) and never
+  touches `PENDING`. `vacuum:true` also runs `VACUUM`. At least one age must be
+  positive.
 - `health` checks SQLite and lists the configured transports.
 - `stats` reports spool counters for dashboards and the evaluation.
-- Errors use `{"ok":false,"error":"invalid_argument|storage|not_found|..."}`.
+- Errors use `{"ok":false,"error":"invalid_argument|storage|not_found|not_sent|not_failed|..."}`.
 
 `libdtn` uses v2 automatically. A bare v1 `OK` is rejected with `Unsupported`:
 it would mean the daemon stored the `DTN/2` request itself as a raw message, so
@@ -212,21 +288,87 @@ claiming success would be wrong. Plain v1 line clients remain supported.
 
 ## Configuration
 
+The daemon reads an optional YAML file (copy
+[`etc/dtn-edge/config.yaml.example`](etc/dtn-edge/config.yaml.example)) and
+validates it at startup. Unknown keys, malformed YAML, bad types, and
+cross-field mistakes are rejected with an actionable error; `--check-config`
+validates without starting. Secrets are never printed: logs and
+`--check-config` show `auth=set/none`, not the credential.
+
+```yaml
+socket:
+  path: /run/dtn-edge/dtn.sock
+  mode: "0660"            # restrictive; SO_PEERCRED allow-list optional
+  max_clients: 64
+  idle_timeout_ms: 5000
+storage:
+  path: /var/lib/dtn-edge/spool.db
+  retention_success_seconds: 604800
+  retention_failed_seconds: 2592000
+  prune_interval_seconds: 300
+retry:
+  max_attempts: 10
+  initial_backoff_ms: 2000
+  max_backoff_ms: 60000
+  jitter: 0.1
+transports: [mqtt, http, tcp]
+mqtt:
+  enabled: true
+  host: broker.example.net
+  port: 8883
+  tls: {enabled: true, ca_file: "", verify_hostname: true}
+http:
+  enabled: true
+  host: relay.example.net
+  port: 8443
+  endpoint: /messages
+  tls: {enabled: true, ca_file: "", verify_hostname: true}
+tcp:
+  enabled: false
+  host: 127.0.0.1
+  port: 9000
+log:
+  level: info
+  output: stderr
+```
+
+Every field can be overridden by a `DTN_EDGE_*` environment variable (used by
+the test suite and development). The historical variables keep working:
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `DTN_EDGE_CONFIG` | — | Config file path (same as `--config`) |
 | `DTN_EDGE_SOCKET` | `/tmp/dtn_edge.sock` | Unix socket path (daemon + libdtn) |
+| `DTN_EDGE_SOCKET_MODE` | `0660` | Octal socket permissions |
+| `DTN_EDGE_MAX_CLIENTS` | `64` | Concurrent acquisition clients |
+| `DTN_EDGE_IDLE_TIMEOUT_MS` | `5000` | Disconnect an idle client after this |
 | `DTN_EDGE_DB_PATH` | `dtn_edge.db` | SQLite spool path |
 | `DTN_EDGE_PROTOCOLS` | `mqtt,http,tcp` | Transport priority order |
 | `DTN_EDGE_MAX_RETRIES` | `10` | Attempts before `FAILED` |
-| `DTN_EDGE_BACKOFF_MS` | `2000` | Base retry delay (doubles up to 60 s) |
+| `DTN_EDGE_BACKOFF_MS` | `2000` | Initial per-message retry delay |
+| `DTN_EDGE_MAX_BACKOFF_MS` | `60000` | Maximum per-message retry delay |
+| `DTN_EDGE_RETRY_JITTER` | `0` | Jitter fraction in `[0,1]` |
+| `DTN_EDGE_RETENTION_SUCCESS_SECONDS` | `0` | SENT/DELIVERED retention (0 = off) |
+| `DTN_EDGE_RETENTION_FAILED_SECONDS` | `0` | FAILED retention (0 = off) |
 | `DTN_EDGE_MQTT_HOST` / `_PORT` | `127.0.0.1` / `1883` | MQTT broker |
 | `DTN_EDGE_MQTT_TOPIC` | `dtn/edge/messages` | MQTT topic |
-| `DTN_EDGE_MQTT_CLIENT_ID` | random | MQTT client id |
+| `DTN_EDGE_MQTT_CLIENT_ID` | generated | MQTT client id |
+| `DTN_EDGE_MQTT_USERNAME` / `_PASSWORD` | empty | MQTT credentials |
+| `DTN_EDGE_MQTT_TLS` / `_CA_FILE` / `_CERT_FILE` / `_KEY_FILE` | off / empty | MQTT TLS |
 | `DTN_EDGE_HTTP_HOST` / `_PORT` / `_ENDPOINT` | `127.0.0.1` / `8000` / `/messages` | HTTP upstream |
+| `DTN_EDGE_HTTP_USERNAME` / `_PASSWORD` | empty | HTTP basic auth |
+| `DTN_EDGE_HTTP_TLS` / `_CA_FILE` / `_CERT_FILE` / `_KEY_FILE` | off / empty | HTTP TLS |
 | `DTN_EDGE_TCP_HOST` / `_PORT` | `127.0.0.1` / `9000` | Raw TCP upstream |
+| `DTN_EDGE_LOG_LEVEL` / `_OUTPUT` | `info` / `stderr` | Logging |
 
-Signal handling: `SIGINT`/`SIGTERM` stop the loop, close the socket, join the
-acquisition thread, and close the database cleanly.
+Signal handling: `SIGINT`/`SIGTERM` stop the acquisition loop, stop forwarding
+after the current attempt, join threads, checkpoint the database, and exit 0.
+Every `PENDING` row is preserved for the next start.
+
+The production [`packaging/dtn-edge.service`](packaging/dtn-edge.service) unit
+starts on boot, runs as the `dtn-edge` user, creates `/run/dtn-edge` and
+`/var/lib/dtn-edge`, sends `SIGTERM` for graceful shutdown, restarts on crash,
+and logs to journald.
 
 ---
 
@@ -234,7 +376,8 @@ acquisition thread, and close the database cleanly.
 
 All transport tests are **self-contained**: each embeds its fake upstream in a
 thread, so no external server is required. The `guarantees` test starts the
-real daemon and a fake TCP upstream and checks the six requirements end to end.
+real daemon and a fake TCP upstream and checks the reliability guarantees end
+to end.
 
 ```sh
 ctest --test-dir build --output-on-failure
@@ -242,17 +385,20 @@ ctest --test-dir build --output-on-failure
 
 | Test | What it proves |
 | --- | --- |
-| `storage` | insert, priority ordering, retry counter, `SENT`, `FAILED`, persistence, idempotent insert, stats |
+| `storage` | insert, priority ordering, retry counter, `SENT`, `FAILED`, persistence, idempotent insert, stats; conditional transitions; `DELIVERED` application ACK; per-message scheduling/history; dead-letter inspection/requeue; concurrent writers; terminal prune; legacy-schema migration |
+| `config` | YAML parsing, unknown-key/type rejection, env overrides, cross-field validation, secret redaction |
+| `acquisition` | 32 simultaneous clients, split/partial reads, v2 framing, slow/idle isolation, oversized-line rejection, `max_clients` bound |
 | `tcp_transport` | accepts a valid `ACK <id>`, rejects a bad reply |
 | `http_transport` | strict JSON ACK accepted, HTTP 500 rejected |
-| `mqtt_transport` | CONNECT/PUBLISH/PUBACK, fallback on unreachable broker |
+| `mqtt_transport` | CONNECT/PUBLISH/PUBACK, fallback on unreachable broker, bounded connect timeout |
 | `libdtn_client` | v2 submit/status/health/stats, duplicates, timeout, callbacks, flat API |
-| `guarantees` | persist-before-ACK, outage retry, strict ACK, no head-of-line blocking, restart/resume, idempotency, shutdown with an idle client |
+| `guarantees` | persist-before-ACK, outage retry, strict ACK, no head-of-line blocking, restart/resume, idempotency, shutdown with an idle client, application ACK + prune, per-message backoff isolation, max-attempts→FAILED + failures/requeue, concurrent submissions, slow-client isolation |
 | `metrics_plot` | spool counters and CSV→SVG rendering for the evaluation figures |
 
-`.github/workflows/ci.yml` builds and runs the whole suite on a clean Ubuntu
-runner, plus a second pass under AddressSanitizer and UndefinedBehaviorSanitizer
-(`-DDTN_SANITIZE=address,undefined`).
+`.github/workflows/ci.yml` installs `libsqlite3-dev libcurl4-openssl-dev
+libssl-dev python3`, validates the example config, then builds and runs the
+whole suite on a clean Ubuntu runner, plus a second pass under AddressSanitizer
+and UndefinedBehaviorSanitizer (`-DDTN_SANITIZE=address,undefined`).
 
 ---
 
@@ -323,49 +469,70 @@ Suggested experiments:
 ## Design decisions
 
 - **Persist before ACK.** The daemon replies `OK` / a v2 success only after
-  SQLite commits, so a client success means the message is durable. WAL protects
-  against power loss.
+  SQLite commits, so a client success means the message is durable. WAL with
+  `synchronous=FULL` fsyncs each commit, so the guarantee holds across power
+  loss, not just process crashes; the cost is one fsync per message.
+- **Concurrent intake, serialized state.** One non-blocking epoll loop serves
+  all clients with per-client buffers, so slow/idle clients cannot block
+  others. Storage access is serialized by one mutex around SQLite, which is
+  the simplest correct model for a Pi-class spool.
+- **Two-stage delivery state.** `SENT` records the transport handoff;
+  `DELIVERED` is an explicit, idempotent application ACK. Retention (`prune`)
+  only ever removes terminal rows, never work still in the spool.
 - **Idempotent intake (v2).** The client-supplied id is the primary key, so a
-  timeout/retry after a lost reply cannot create a second copy.
-- **Priority with fallback.** A single ordered list of transports; the first
-  valid ACK wins. This tolerates one upstream being unavailable.
-- **Bounded retries + anti-starvation.** A poison message is retried a bounded
-  number of times before `FAILED`; at equal priority, already-retried messages
-  move behind fresh ones so they cannot block the queue.
+  timeout/retry after a lost reply cannot create a second copy. Generated ids
+  combine a process nonce, pid, monotonic clock, and atomic counter.
+- **Per-message scheduling.** Each row stores `next_attempt_at`; the forwarder
+  only picks due rows and polls briefly (200 ms), so a message in a long
+  backoff never delays fresh work. Priority ordering keeps the queue fair.
+- **Bounded retries + dead letters.** Failures append to `retry_history`; after
+  `max_attempts` the row becomes `FAILED` with `failed_at`/`terminal_at`.
+  Operators inspect with `failures` and recover with `requeue`.
 - **Transport-agnostic core.** `ITransport` keeps the spool/queue independent
-  of MQTT/HTTP/TCP.
-- **No heavy dependencies for MQTT.** The raw 3.1.1 client avoids an extra
-  library; only the daemon's HTTP path needs libcurl.
+  of MQTT/HTTP/TCP. TLS verification is always on when TLS is enabled.
+- **No YAML dependency.** A small in-tree YAML-subset parser keeps the
+  dependency surface small while still validating strictly.
 
 ## Guarantees
 
 | Requirement | Status | How |
 | --- | --- | --- |
-| Store before send | Yes | `Storage` commits (`WAL`) before the forwarding loop can see the row; `OK` / v2 success is sent only after the commit |
-| No loss when the network is down | Yes | Messages stay `PENDING`; after the retry budget they become `FAILED` but are **retained**, and `scripts/requeue.py` restores them |
-| Automatic retry | Yes | Failed sends call `mark_retry`; the loop retries with exponential backoff (2 s → 60 s), counting failed rounds rather than messages |
-| A bad message must not block others | Yes | At equal priority, `retry_count ASC` moves retried messages behind fresh ones; backoff is per failed round, not per message |
+| Store before send | Yes | `Storage` commits (`WAL`, `synchronous=FULL`) before the forwarding loop can see the row; `OK` / v2 success is sent only after the commit |
+| No loss when the network is down | Yes | Messages stay `PENDING`; after the retry budget they become `FAILED` but are **retained**, and `requeue` (or `scripts/requeue.py`) restores them |
+| Automatic retry | Yes | Failed sends call `mark_retry`; each message gets exponential backoff (`initial → 2× → … → max`, optional jitter) stored in `next_attempt_at` |
+| A bad message must not block others | Yes | Per-message due times plus `retry_count ASC` for equal priority; a backed-off poison message never delays fresh work |
 | No delivery before ACK | Yes | `mark_sent` runs only when the transport returns a valid ACK (MQTT `PUBACK` with matching id, HTTP JSON `ACK` + exact id, TCP `ACK <id>`) |
-| Safe restart | Yes | SQLite WAL + `PENDING` rows survive crashes; the daemon resumes them on restart, removes stale sockets, and `stop()` unblocks idle acquisition clients |
+| Application-level ACK | Yes (v2) | `ack` moves `SENT -> DELIVERED` idempotently; a message without a transport ACK is refused (`not_sent`) |
+| Dead-letter visibility/recovery | Yes (v2) | `failures` lists `FAILED` rows with reasons/history; `requeue` restores one or all with a fresh budget |
+| Bounded retention | Yes | Automatic (`prune_interval_seconds`) and on-demand `prune` delete only terminal rows older than the configured ages; `PENDING` is never deleted |
+| Safe restart | Yes | SQLite WAL + `synchronous=FULL` + `PENDING` rows survive crashes; the daemon resumes them on restart, removes stale sockets, and `stop()` unblocks idle acquisition clients |
+| Concurrent clients | Yes | epoll + non-blocking sockets + per-client buffers; max-client, idle, line, and output limits |
 | Idempotent submission | Yes (v2) | A client-supplied id is a primary key; `INSERT OR IGNORE` reports `duplicate:true` and keeps one row |
-| Observable | Yes (v2) | `status`, `health` and `stats` commands; `scripts/metrics.py` → `scripts/plot.py` for time-series figures |
+| Security | Partial | Restrictive socket mode, optional `SO_PEERCRED` allow-list, bounded messages, TLS verification + mTLS for HTTP/MQTT, secrets kept out of logs. See limitations |
+| Observable | Yes (v2) | `status`, `health`, `stats`, `ack`, `prune`, `failures`, `requeue`; structured logs; `scripts/metrics.py` → `scripts/plot.py` |
 
-**Boundary:** these are **transport-level handoff ACKs** (broker/server accepted
-the message), not an end-to-end consumer ACK. Delivery is **at-least-once**: a
-crash between the upstream ACK and `mark_sent` can cause one duplicate; the v2
-idempotency key lets an application suppress that duplicate at intake.
+**Boundary:** `SENT` is a **transport-level handoff ACK** (broker/server accepted
+the message). `DELIVERED` is set only when the application/consumer explicitly
+calls the v2 `ack` command; there is no automatic end-to-end ACK. Forwarding is
+**at-least-once**: a crash between the upstream ACK and `mark_sent` can cause one
+duplicate; the v2 idempotency key lets an application suppress that duplicate at
+intake, and `ack` is idempotent on the delivery side.
 
 ## Limitations / future work
 
 - ACK semantics differ per transport: MQTT `PUBACK` is broker-level and HTTP
-  200 is server-level; true end-to-end delivery still needs an application ACK
-  (the v2 `status` state is the daemon's persisted state).
-- No TLS or authentication on any transport or on the Unix socket.
+  200 is server-level; `DELIVERED` still requires the application to call the
+  v2 `ack` command.
+- Raw TCP has no transport encryption; use MQTT/HTTP with TLS, or a tunnel.
+  TLS *verification* is implemented but the in-tree raw MQTT client has not
+  been exercised against a public broker in this repository's automated tests.
+- The Unix socket relies on filesystem permissions and optional `SO_PEERCRED`;
+  there is no per-message authentication or authorization beyond the uid
+  allow-list.
 - MQTT uses one connection per message (simple, matches HTTP/TCP), not a
   persistent session.
-- The spool grows without pruning; archive or `VACUUM` it periodically for
-  long-running deployments.
-- `SENT` is terminal; there is no separate `DELIVERED`/consumer-ack state yet.
+- The YAML subset supports the shipped schema only (no anchors, multi-line
+  scalars, or nested flow maps beyond the documented forms).
 
 ---
 
@@ -373,6 +540,12 @@ idempotency key lets an application suppress that duplicate at intake.
 
 ```
 CMakeLists.txt              top-level build (daemon + libdtn + tests)
+ARCHITECTURE.md             module, data-flow, concurrency, and lifecycle design
+DOCUMENTATION.md            full libdtn API reference
+FEATURES.md                 engineering features and correctness guarantees
+etc/dtn-edge/               example daemon configuration
+packaging/                  systemd unit
+docs/QEMU_TESTING.md        end-to-end QEMU validation procedure (not yet run)
 include/dtn_edge/           daemon headers
 src/                        daemon sources
 libdtn/                     client library + example + tests

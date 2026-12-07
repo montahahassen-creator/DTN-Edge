@@ -1,6 +1,7 @@
 
 # Dossier de compilation
 build/
+build-*/
 
 # Fichiers temporaires
 *.o

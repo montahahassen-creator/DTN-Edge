@@ -1,21 +1,26 @@
+#include "dtn_edge/config.hpp"
 #include "dtn_edge/data_acquisition.hpp"
-#include "dtn_edge/message_manager.hpp"
-#include "dtn_edge/storage.hpp"
-#include "dtn_edge/queue_manager.hpp"
-#include "dtn_edge/network_manager.hpp"
 #include "dtn_edge/http_manager.hpp"
+#include "dtn_edge/log.hpp"
+#include "dtn_edge/message_manager.hpp"
 #include "dtn_edge/mqtt_manager.hpp"
+#include "dtn_edge/network_manager.hpp"
+#include "dtn_edge/storage.hpp"
 #include "dtn_edge/transport.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -36,78 +41,18 @@ bool should_stop() {
 
 constexpr std::size_t kMaxPayloadSize = 1024 * 1024;
 
-// Meme resolution que libdtn : DTN_EDGE_SOCKET, sinon le chemin par defaut.
-std::string socket_path()
-{
-    if (const char* configured = std::getenv("DTN_EDGE_SOCKET")) {
-        if (*configured != '\0') {
-            return configured;
-        }
-    }
-    return "/tmp/dtn_edge.sock";
-}
-
-std::string env_or(const char* name, const std::string& fallback)
-{
-    if (const char* value = std::getenv(name)) {
-        if (*value != '\0') {
-            return value;
-        }
-    }
-    return fallback;
-}
-
-int env_int_or(const char* name, int fallback)
-{
-    if (const char* value = std::getenv(name)) {
-        try {
-            return std::stoi(value);
-        }
-        catch (const std::exception&) {
-            std::cerr << "Valeur invalide pour " << name
-                      << ", utilisation de " << fallback << std::endl;
-        }
-    }
-    return fallback;
-}
-
-// "mqtt,http,tcp" -> {"mqtt", "http", "tcp"}
-std::vector<std::string> parse_protocols(const std::string& value)
-{
-    std::vector<std::string> protocols;
-    std::string current;
-
-    for (char c : value) {
-        if (c == ',' || c == ' ' || c == '\t') {
-            if (!current.empty()) {
-                protocols.push_back(current);
-                current.clear();
-            }
-        }
-        else {
-            current += c;
-        }
-    }
-
-    if (!current.empty()) {
-        protocols.push_back(current);
-    }
-
-    return protocols;
-}
-
 // Attente interruptible : reactif a SIGINT/SIGTERM.
 void sleep_interruptible(std::chrono::milliseconds duration)
 {
     const auto deadline = std::chrono::steady_clock::now() + duration;
 
     while (!should_stop() && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
 
 // ---------------------------------------------------------------------------
-// Petits utilitaires JSON (protocole v2), sans dependance externe.
+// Pert petits utilitaires JSON (protocole v2), sans dependance externe.
 // ---------------------------------------------------------------------------
 
 bool parse_json_string(const std::string& text, std::size_t& pos, std::string& out)
@@ -222,9 +167,9 @@ bool json_get_string(const std::string& json,
         && parse_json_string(json, pos, out);
 }
 
-bool json_get_int(const std::string& json,
-                  const std::string& key,
-                  int& out)
+bool json_get_int64(const std::string& json,
+                    const std::string& key,
+                    long long& out)
 {
     std::size_t pos = 0;
     if (!json_value_position(json, key, pos)) {
@@ -242,15 +187,69 @@ bool json_get_int(const std::string& json,
         return false;
     }
 
-    long long value = 0;
+    // Accumule sans jamais dépasser la capacité de long long : une saisie
+    // hostile comme "999999999999999999999" doit être rejetée, pas provoquer
+    // un dépassement signé (comportement indéfini en C++).
+    const unsigned long long limit = negative
+        ? static_cast<unsigned long long>(LLONG_MAX) + 1ULL
+        : static_cast<unsigned long long>(LLONG_MAX);
+
+    unsigned long long value = 0;
     while (pos < json.size() &&
            std::isdigit(static_cast<unsigned char>(json[pos]))) {
-        value = value * 10 + (json[pos] - '0');
+        const unsigned int digit =
+            static_cast<unsigned int>(json[pos] - '0');
+        if (value > (limit - digit) / 10ULL) {
+            return false;
+        }
+        value = value * 10ULL + digit;
         ++pos;
     }
 
-    out = static_cast<int>(negative ? -value : value);
+    if (negative) {
+        out = (value == static_cast<unsigned long long>(LLONG_MAX) + 1ULL)
+            ? LLONG_MIN
+            : -static_cast<long long>(value);
+    }
+    else {
+        out = static_cast<long long>(value);
+    }
     return true;
+}
+
+bool json_get_int(const std::string& json,
+                  const std::string& key,
+                  int& out)
+{
+    long long value = 0;
+    if (!json_get_int64(json, key, value)) {
+        return false;
+    }
+    if (value < INT_MIN || value > INT_MAX) {
+        return false;
+    }
+    out = static_cast<int>(value);
+    return true;
+}
+
+bool json_get_bool(const std::string& json,
+                   const std::string& key,
+                   bool& out)
+{
+    std::size_t pos = 0;
+    if (!json_value_position(json, key, pos)) {
+        return false;
+    }
+
+    if (json.compare(pos, 4, "true") == 0) {
+        out = true;
+        return true;
+    }
+    if (json.compare(pos, 5, "false") == 0) {
+        out = false;
+        return true;
+    }
+    return false;
 }
 
 std::string v2_error(const std::string& code,
@@ -282,8 +281,53 @@ std::string v2_status_ok(const Message& message)
          + "\",\"status\":\"" + MessageManager::json_escape(message.status)
          + "\",\"retry_count\":" + std::to_string(message.retry_count)
          + ",\"priority\":" + std::to_string(message.priority)
+         + ",\"created_at\":\"" + MessageManager::json_escape(message.created_at)
+         + "\",\"next_attempt_at\":" + std::to_string(message.next_attempt_at)
+         + ",\"failed_at\":" + std::to_string(message.failed_at)
          + ",\"last_error\":\"" + MessageManager::json_escape(message.last_error)
-         + "\"}";
+         + "\",\"retry_history\":\""
+         + MessageManager::json_escape(message.retry_history) + "\"}";
+}
+
+std::string v2_ack_ok(const std::string& id, bool duplicate)
+{
+    return "DTN/2 {\"ok\":true,\"id\":\""
+         + MessageManager::json_escape(id)
+         + "\",\"status\":\"DELIVERED\",\"duplicate\":"
+         + (duplicate ? "true" : "false") + "}";
+}
+
+std::string v2_prune_ok(const PruneResult& result)
+{
+    return "DTN/2 {\"ok\":true,\"deleted\":"
+         + std::to_string(result.deleted)
+         + ",\"sent\":" + std::to_string(result.sent)
+         + ",\"delivered\":" + std::to_string(result.delivered)
+         + ",\"failed\":" + std::to_string(result.failed)
+         + ",\"vacuumed\":" + (result.vacuumed ? "true" : "false")
+         + "}";
+}
+
+std::string v2_failure_list(const std::vector<Message>& failures)
+{
+    std::string out = "DTN/2 {\"ok\":true,\"failures\":[";
+    for (std::size_t i = 0; i < failures.size(); ++i) {
+        const Message& m = failures[i];
+        if (i > 0) {
+            out += ",";
+        }
+        out += "{\"id\":\"" + MessageManager::json_escape(m.id)
+             + "\",\"status\":\"" + MessageManager::json_escape(m.status)
+             + "\",\"retry_count\":" + std::to_string(m.retry_count)
+             + ",\"priority\":" + std::to_string(m.priority)
+             + ",\"created_at\":\"" + MessageManager::json_escape(m.created_at)
+             + "\",\"failed_at\":" + std::to_string(m.failed_at)
+             + ",\"last_error\":\"" + MessageManager::json_escape(m.last_error)
+             + "\",\"retry_history\":\""
+             + MessageManager::json_escape(m.retry_history) + "\"}";
+    }
+    out += "],\"count\":" + std::to_string(failures.size()) + "}";
+    return out;
 }
 
 bool valid_message_id(const std::string& id)
@@ -301,6 +345,82 @@ bool valid_message_id(const std::string& id)
     return true;
 }
 
+// Per-message exponential backoff. `failed_attempts` is 1 for the first
+// failed attempt, so the first delay is initial_backoff_ms. The result is
+// capped at max_backoff_ms and optionally increased by up to `jitter`.
+int compute_backoff_ms(const dtn::RetryConfig& retry,
+                       int failed_attempts,
+                       std::mt19937_64& rng)
+{
+    long long delay = retry.initial_backoff_ms;
+    const long long cap = retry.max_backoff_ms;
+
+    for (int attempt = 1; attempt < failed_attempts && delay < cap; ++attempt) {
+        delay *= 2;
+        if (delay > cap) {
+            delay = cap;
+        }
+    }
+    if (delay > cap) {
+        delay = cap;
+    }
+
+    if (retry.jitter > 0.0 && delay > 0) {
+        std::uniform_real_distribution<double> dist(0.0, retry.jitter);
+        delay += static_cast<long long>(dist(rng) * static_cast<double>(delay));
+        if (delay > cap) {
+            delay = cap;
+        }
+    }
+
+    if (delay < 1) {
+        delay = 1;
+    }
+    return static_cast<int>(std::min<long long>(delay, INT_MAX));
+}
+
+std::vector<std::string> active_protocols(const dtn::Config& config)
+{
+    std::vector<std::string> active;
+    for (const std::string& protocol : config.protocols) {
+        if ((protocol == "mqtt" && config.mqtt.enabled) ||
+            (protocol == "http" && config.http.enabled) ||
+            (protocol == "tcp" && config.tcp.enabled)) {
+            active.push_back(protocol);
+        }
+    }
+    return active;
+}
+
+std::string json_string_array(const std::vector<std::string>& values)
+{
+    std::string out = "[";
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i > 0) {
+            out += ",";
+        }
+        out += "\"" + MessageManager::json_escape(values[i]) + "\"";
+    }
+    out += "]";
+    return out;
+}
+
+void usage(const char* program)
+{
+    std::cout
+        << "Usage: " << program << " [options] [transports]\n"
+        << "\n"
+        << "Options:\n"
+        << "  --config PATH    Load a YAML configuration file\n"
+        << "  --check-config   Validate the configuration and exit\n"
+        << "  --help           Show this message\n"
+        << "\n"
+        << "The optional positional argument is a comma-separated transport\n"
+        << "order (for example \"tcp\" or \"http,mqtt\").\n"
+        << "Defaults: /etc/dtn-edge/config.yaml when present, then DTN_EDGE_*\n"
+        << "environment variables, then built-in development defaults.\n";
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -311,55 +431,142 @@ int main(int argc, char* argv[])
 
     try
     {
-        // Ordre de priorite des transports : argument CLI, puis
-        // DTN_EDGE_PROTOCOLS, sinon MQTT -> HTTP -> TCP.
-        const std::string configured_protocols = (argc > 1)
-            ? std::string(argv[1])
-            : env_or("DTN_EDGE_PROTOCOLS", "mqtt,http,tcp");
+        // -------------------------------------------------------------------
+        // 1. Command line, configuration file, environment overrides.
+        // -------------------------------------------------------------------
+        std::string config_path;
+        bool config_path_explicit = false;
+        bool check_config = false;
+        std::string positional_protocols;
 
-        const std::vector<std::string> protocols =
-            parse_protocols(configured_protocols);
-
-        const int max_retries = std::max(1, env_int_or("DTN_EDGE_MAX_RETRIES", 10));
-        const int backoff_ms = std::max(1, env_int_or("DTN_EDGE_BACKOFF_MS", 2000));
-
-        // 1. Initialiser les modules
-        Storage storage(env_or("DTN_EDGE_DB_PATH", "dtn_edge.db"));
-        MessageManager message_manager;
-        QueueManager queue_manager(storage);
-
-        // 2. Construire la liste ordonnee des transports avec repli
-        TransportManager transports;
-
-        for (const std::string& protocol : protocols) {
-            if (protocol == "http") {
-                transports.add(std::make_shared<HttpManager>(
-                    env_or("DTN_EDGE_HTTP_HOST", "127.0.0.1"),
-                    env_int_or("DTN_EDGE_HTTP_PORT", 8000),
-                    env_or("DTN_EDGE_HTTP_ENDPOINT", "/messages"),
-                    3
-                ));
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                usage(argv[0]);
+                return 0;
             }
-            else if (protocol == "mqtt") {
-                transports.add(std::make_shared<MqttManager>(
-                    env_or("DTN_EDGE_MQTT_HOST", "127.0.0.1"),
-                    env_int_or("DTN_EDGE_MQTT_PORT", 1883),
-                    env_or("DTN_EDGE_MQTT_TOPIC", "dtn/edge/messages"),
-                    env_or("DTN_EDGE_MQTT_CLIENT_ID", ""),
-                    60,
-                    3
-                ));
+            if (arg == "--check-config") {
+                check_config = true;
+                continue;
             }
-            else if (protocol == "tcp") {
-                transports.add(std::make_shared<NetworkManager>(
-                    env_or("DTN_EDGE_TCP_HOST", "127.0.0.1"),
-                    env_int_or("DTN_EDGE_TCP_PORT", 9000),
-                    3
-                ));
+            if (arg == "--config") {
+                if (i + 1 >= argc) {
+                    std::cerr << "--config requires a path\n";
+                    return 2;
+                }
+                config_path = argv[++i];
+                config_path_explicit = true;
+                continue;
+            }
+            if (arg.rfind("--config=", 0) == 0) {
+                config_path = arg.substr(std::string("--config=").size());
+                config_path_explicit = true;
+                continue;
+            }
+            if (!arg.empty() && arg.front() == '-') {
+                std::cerr << "Unknown option: " << arg << "\n";
+                usage(argv[0]);
+                return 2;
+            }
+            if (positional_protocols.empty()) {
+                positional_protocols = arg;
             }
             else {
-                std::cerr << "Transport inconnu ignore : "
-                          << protocol << std::endl;
+                std::cerr << "Unexpected argument: " << arg << "\n";
+                return 2;
+            }
+        }
+
+        if (config_path.empty()) {
+            const char* from_env = std::getenv("DTN_EDGE_CONFIG");
+            if (from_env != nullptr && *from_env != '\0') {
+                config_path = from_env;
+                config_path_explicit = true;
+            }
+        }
+
+        const std::string default_config = "/etc/dtn-edge/config.yaml";
+
+        dtn::Config config = dtn::Config::defaults();
+
+        if (config_path.empty()) {
+            std::ifstream probe(default_config);
+            if (probe.good()) {
+                config_path = default_config;
+            }
+        }
+
+        if (!config_path.empty()) {
+            std::string error;
+            if (!dtn::Config::load_file(config_path, config, error)) {
+                if (config_path_explicit || config_path == default_config) {
+                    // A file discovered at the production path must be valid:
+                    // silently falling back would hide an operator mistake.
+                    std::cerr << "Configuration error: " << error << "\n";
+                    return 2;
+                }
+            }
+        }
+
+        std::string error;
+        if (!config.apply_environment(error)) {
+            std::cerr << "Configuration error: " << error << "\n";
+            return 2;
+        }
+
+        // Command-line transport order has the highest precedence.
+        if (!positional_protocols.empty()) {
+            config.protocols = dtn::parse_protocol_list(positional_protocols);
+            config.mqtt.enabled = false;
+            config.http.enabled = false;
+            config.tcp.enabled = false;
+            for (const std::string& protocol : config.protocols) {
+                if (protocol == "mqtt") config.mqtt.enabled = true;
+                if (protocol == "http") config.http.enabled = true;
+                if (protocol == "tcp") config.tcp.enabled = true;
+            }
+        }
+
+        if (!config.validate(error)) {
+            std::cerr << "Configuration error: " << error << "\n";
+            return 2;
+        }
+
+        if (!dtn::Logger::configure(config.log.level, config.log.output, error)) {
+            std::cerr << "Logging error: " << error << "\n";
+            return 2;
+        }
+
+        const std::vector<std::string> active = active_protocols(config);
+
+        if (check_config) {
+            std::cout << "configuration OK: " << config.redacted_summary() << "\n";
+            dtn::Logger::shutdown();
+            return 0;
+        }
+
+        dtn::Logger::info(
+            "main",
+            "configuration loaded: " + config.redacted_summary()
+        );
+
+        // -------------------------------------------------------------------
+        // 2. Storage and transports.
+        // -------------------------------------------------------------------
+        Storage storage(config.storage.path);
+        MessageManager message_manager;
+
+        TransportManager transports;
+
+        for (const std::string& protocol : active) {
+            if (protocol == "http") {
+                transports.add(std::make_shared<HttpManager>(config.http));
+            }
+            else if (protocol == "mqtt") {
+                transports.add(std::make_shared<MqttManager>(config.mqtt));
+            }
+            else if (protocol == "tcp") {
+                transports.add(std::make_shared<NetworkManager>(config.tcp));
             }
         }
 
@@ -367,24 +574,55 @@ int main(int argc, char* argv[])
             throw std::runtime_error("Aucun transport valide configure");
         }
 
-        // 3. Demarrer Data Acquisition dans un thread.
-        //    Le handler v2 traite submit/status/health/stats ; les lignes
-        //    brutes (v1) continuent de passer par le callback historique.
+        const dtn::RetryConfig& retry = config.retry;
+        std::mt19937_64 rng(
+            static_cast<std::uint64_t>(std::random_device{}()) ^
+            static_cast<std::uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count()
+            )
+        );
+
+        // Automatic retention: keep terminal rows for the configured ages.
+        const bool retention_enabled =
+            config.storage.retention_success_seconds > 0 ||
+            config.storage.retention_failed_seconds > 0;
+        auto next_prune = std::chrono::steady_clock::now() +
+            std::chrono::seconds(config.storage.prune_interval_seconds);
+
+        // -------------------------------------------------------------------
+        // 3. Acquisition server (epoll, one event loop, serialized handlers).
+        // -------------------------------------------------------------------
+        AcquisitionOptions acquisition_options;
+        acquisition_options.max_clients = config.socket.max_clients;
+        acquisition_options.idle_timeout_ms = config.socket.idle_timeout_ms;
+        acquisition_options.max_line_bytes = config.socket.max_line_bytes;
+        acquisition_options.max_output_bytes = config.socket.max_output_bytes;
+        acquisition_options.backlog = config.socket.backlog;
+        acquisition_options.socket_mode = static_cast<mode_t>(config.socket.mode);
+        acquisition_options.allowed_uids = config.socket.allowed_uids;
+
         DataAcquisition acquisition(
-            socket_path(),
+            config.socket.path,
 
             [&](const std::string& payload) -> bool
             {
+                if (payload.empty() || payload.size() >= kMaxPayloadSize) {
+                    return false;
+                }
+
                 Message message = message_manager.create(payload);
 
                 if (storage.insert(message))
                 {
-                    std::cout << "Message enregistre : "
-                              << message.id << std::endl;
+                    dtn::Logger::info(
+                        "acquisition",
+                        "message stored id=" + message.id +
+                        " bytes=" + std::to_string(payload.size())
+                    );
                     return true;
                 }
 
-                std::cerr << "Erreur SQLite" << std::endl;
+                dtn::Logger::error("acquisition", "SQLite insert failed");
                 return false;
             },
 
@@ -442,8 +680,11 @@ int main(int argc, char* argv[])
                         }
                     }
                     else {
-                        std::cout << "Message enregistre : "
-                                  << message.id << std::endl;
+                        dtn::Logger::info(
+                            "acquisition",
+                            "message stored id=" + message.id +
+                            " bytes=" + std::to_string(payload.size())
+                        );
                     }
 
                     return v2_submit_ok(message, duplicate);
@@ -464,25 +705,43 @@ int main(int argc, char* argv[])
                     return v2_status_ok(message);
                 }
 
+                // --- ack (application-level, SENT -> DELIVERED) ---
+                if (command == "ack") {
+                    std::string id;
+                    if (!json_get_string(body, "id", id) || id.empty()) {
+                        return v2_error("invalid_argument", "missing id");
+                    }
+
+                    switch (storage.acknowledge(id)) {
+                        case AckOutcome::Delivered:
+                            return v2_ack_ok(id, false);
+                        case AckOutcome::AlreadyDelivered:
+                            return v2_ack_ok(id, true);
+                        case AckOutcome::NotSent:
+                            return v2_error(
+                                "not_sent",
+                                "message has no transport ACK yet"
+                            );
+                        case AckOutcome::NotFound:
+                            return v2_error("not_found", "unknown message id");
+                        case AckOutcome::Error:
+                            return v2_error("storage", "SQLite update failed");
+                    }
+
+                    return v2_error("storage", "unreachable ack outcome");
+                }
+
                 // --- health ---
                 if (command == "health") {
                     const StorageStats counters = storage.stats();
 
-                    std::string links = "[";
-                    for (std::size_t i = 0; i < protocols.size(); ++i) {
-                        if (i > 0) {
-                            links += ",";
-                        }
-                        links += "\"" + MessageManager::json_escape(protocols[i]) + "\"";
-                    }
-                    links += "]";
-
                     return "DTN/2 {\"ok\":true,\"storage\":"
                          + std::string(storage.healthy() ? "true" : "false")
-                         + ",\"links\":" + links
+                         + ",\"links\":" + json_string_array(active)
                          + ",\"queue\":{\"total\":" + std::to_string(counters.total)
                          + ",\"pending\":" + std::to_string(counters.pending)
                          + ",\"sent\":" + std::to_string(counters.sent)
+                         + ",\"delivered\":" + std::to_string(counters.delivered)
                          + ",\"failed\":" + std::to_string(counters.failed)
                          + "}}";
                 }
@@ -495,13 +754,116 @@ int main(int argc, char* argv[])
                          + std::to_string(counters.total)
                          + ",\"pending\":" + std::to_string(counters.pending)
                          + ",\"sent\":" + std::to_string(counters.sent)
+                         + ",\"delivered\":" + std::to_string(counters.delivered)
                          + ",\"failed\":" + std::to_string(counters.failed)
                          + ",\"retries\":" + std::to_string(counters.retries)
                          + "}";
                 }
 
+                // --- prune (retention policy for terminal messages) ---
+                if (command == "prune") {
+                    long long success_age = 0;
+                    long long failed_age = 0;
+                    bool vacuum = false;
+
+                    json_get_int64(body, "success_age", success_age);
+                    json_get_int64(body, "failed_age", failed_age);
+                    json_get_bool(body, "vacuum", vacuum);
+
+                    if (success_age < 0 || failed_age < 0) {
+                        return v2_error(
+                            "invalid_argument",
+                            "ages must be zero or positive"
+                        );
+                    }
+                    if (success_age == 0 && failed_age == 0) {
+                        return v2_error(
+                            "invalid_argument",
+                            "set success_age or failed_age"
+                        );
+                    }
+
+                    const PruneResult result = storage.prune(
+                        success_age, failed_age, vacuum
+                    );
+
+                    if (!result.ok) {
+                        return v2_error("storage", "prune failed");
+                    }
+                    dtn::Logger::info(
+                        "storage",
+                        "prune deleted=" + std::to_string(result.deleted)
+                    );
+                    return v2_prune_ok(result);
+                }
+
+                // --- failures (dead-letter inspection) ---
+                if (command == "failures") {
+                    int limit = 100;
+                    json_get_int(body, "limit", limit);
+                    if (limit < 1) {
+                        limit = 1;
+                    }
+                    if (limit > 1000) {
+                        limit = 1000;
+                    }
+
+                    return v2_failure_list(storage.failures(limit));
+                }
+
+                // --- requeue (dead-letter recovery) ---
+                if (command == "requeue") {
+                    bool all = false;
+                    json_get_bool(body, "all", all);
+
+                    if (all) {
+                        const long long count = storage.requeue_all();
+                        if (count < 0) {
+                            return v2_error("storage", "requeue failed");
+                        }
+                        dtn::Logger::info(
+                            "storage",
+                            "requeued " + std::to_string(count) + " failed messages"
+                        );
+                        return "DTN/2 {\"ok\":true,\"requeued\":"
+                             + std::to_string(count) + "}";
+                    }
+
+                    std::string id;
+                    if (!json_get_string(body, "id", id) || id.empty()) {
+                        return v2_error(
+                            "invalid_argument",
+                            "missing id (or set all:true)"
+                        );
+                    }
+
+                    switch (storage.requeue(id)) {
+                        case RequeueOutcome::Requeued:
+                            dtn::Logger::info(
+                                "storage",
+                                "requeued failed message id=" + id
+                            );
+                            return "DTN/2 {\"ok\":true,\"id\":\""
+                                 + MessageManager::json_escape(id)
+                                 + "\",\"status\":\"PENDING\"}";
+                        case RequeueOutcome::NotFound:
+                            return v2_error("not_found", "unknown message id");
+                        case RequeueOutcome::NotFailed:
+                            return v2_error(
+                                "not_failed",
+                                "message is not in FAILED state"
+                            );
+                        case RequeueOutcome::Error:
+                            return v2_error("storage", "requeue failed");
+                    }
+
+                    return v2_error("storage", "unreachable requeue outcome");
+                }
+
                 return v2_error("unknown_command", command);
-            }
+            },
+
+            acquisition_options
         );
 
         std::thread acquisition_thread(
@@ -513,31 +875,27 @@ int main(int argc, char* argv[])
                 }
                 catch (const std::exception& e)
                 {
-                    std::cerr << "Erreur Data Acquisition : "
-                              << e.what() << std::endl;
+                    dtn::Logger::error(
+                        "acquisition",
+                        std::string("server stopped: ") + e.what()
+                    );
+                    g_stop = 1;
                 }
             }
         );
 
-        std::cout << "DTN-Edge demarre, ordre des transports : "
-                  << configured_protocols
-                  << " (max retries: " << max_retries
-                  << ", backoff: " << backoff_ms << " ms)" << std::endl;
+        dtn::Logger::info(
+            "main",
+            "DTN-Edge started transports=" + json_string_array(active) +
+            " max_attempts=" + std::to_string(retry.max_attempts)
+        );
 
-        // 4. Boucle de transmission : essaie les transports dans l'ordre.
-        // Le backoff compte des *tours* consecutifs sans succes, pas des
-        // messages : sinon un lot de 5 echecs ferait bondir l'attente et
-        // retarderait inutilement les messages neufs.
-        int consecutive_failed_rounds = 0;
-
+        // -------------------------------------------------------------------
+        // 4. Forwarding loop: eligible PENDING rows, per-message backoff.
+        // -------------------------------------------------------------------
         while (!should_stop())
         {
-            // Recuperer les messages PENDING
-            std::vector<Message> messages =
-                queue_manager.next_batch(5);
-
-            bool any_success = false;
-            bool any_failure = false;
+            std::vector<Message> messages = storage.pending(5);
 
             for (const Message& message : messages)
             {
@@ -545,90 +903,129 @@ int main(int argc, char* argv[])
                     break;
                 }
 
-                std::cout << "Envoi du message : "
-                          << message.id << std::endl;
+                // The row may have been re-queued or otherwise changed by an
+                // operator between the batch query and this attempt. Re-check
+                // the durable state before spending a transport timeout.
+                Message current;
+                if (!storage.get(message.id, current) ||
+                    current.status != "PENDING") {
+                    continue;
+                }
 
-                // Premier transport qui confirme l'ACK gagne, sinon repli.
-                const std::string used = transports.send(message);
+                dtn::Logger::debug(
+                    "forward",
+                    "attempt id=" + current.id +
+                    " retry=" + std::to_string(current.retry_count)
+                );
+
+                const std::string used = transports.send(current);
 
                 if (!used.empty())
                 {
-                    storage.mark_sent(message.id);
-                    any_success = true;
-
-                    std::cout << "Message SENT via " << used << " : "
-                              << message.id << std::endl;
+                    if (storage.mark_sent(current.id)) {
+                        dtn::Logger::info(
+                            "forward",
+                            "SENT via " + used + " id=" + current.id
+                        );
+                    }
+                    else {
+                        // ACK reçu mais la ligne n'était plus PENDING (état
+                        // terminal atteint entre-temps) : ne pas écraser.
+                        dtn::Logger::warn(
+                            "forward",
+                            "ACK received but state is not PENDING id=" + current.id
+                        );
+                    }
                 }
                 else
                 {
-                    const int next_retry = message.retry_count + 1;
+                    const int failed_attempts = current.retry_count + 1;
+                    const std::string reason =
+                        "no transport confirmed the ACK";
 
-                    if (next_retry >= max_retries)
+                    if (failed_attempts >= retry.max_attempts)
                     {
-                        storage.mark_failed(
-                            message.id,
-                            "Nombre maximal de tentatives atteint"
+                        storage.mark_failed(current.id, reason);
+                        dtn::Logger::warn(
+                            "forward",
+                            "FAILED after " + std::to_string(failed_attempts) +
+                            " attempts id=" + current.id
                         );
-
-                        std::cout << "Message FAILED : "
-                                  << message.id << std::endl;
                     }
                     else
                     {
-                        storage.mark_retry(
-                            message.id,
-                            "Aucun transport n'a confirme l'ACK"
+                        const int delay_ms = compute_backoff_ms(
+                            retry, failed_attempts, rng
                         );
-
-                        std::cout << "Message conserve en PENDING : "
-                                  << message.id << std::endl;
+                        storage.mark_retry(current.id, reason, delay_ms);
+                        dtn::Logger::info(
+                            "forward",
+                            "retry scheduled in " + std::to_string(delay_ms) +
+                            " ms id=" + current.id
+                        );
                     }
-
-                    any_failure = true;
                 }
-            }
-
-            if (any_success) {
-                consecutive_failed_rounds = 0;
-            }
-            else if (any_failure) {
-                ++consecutive_failed_rounds;
-            }
-            else {
-                // File vide : aucun backoff a conserver.
-                consecutive_failed_rounds = 0;
             }
 
             if (should_stop()) {
                 break;
             }
 
-            // Attente courte quand la file est vide, repli exponentiel
-            // (base -> base*2 -> ... plafonne a 60 s) apres un echec.
-            int delay_ms = 200;
-            if (consecutive_failed_rounds > 0) {
-                const int exponent = std::min(consecutive_failed_rounds - 1, 5);
-                const long long candidate =
-                    static_cast<long long>(backoff_ms) * (1 << exponent);
-                delay_ms = static_cast<int>(
-                    std::min<long long>(60000, candidate)
+            // Automatic retention. PENDING rows are never touched by prune.
+            if (retention_enabled &&
+                std::chrono::steady_clock::now() >= next_prune) {
+                const PruneResult pruned = storage.prune(
+                    config.storage.retention_success_seconds,
+                    config.storage.retention_failed_seconds,
+                    config.storage.vacuum_on_prune
                 );
+                if (pruned.ok) {
+                    dtn::Logger::info(
+                        "storage",
+                        "automatic prune deleted=" +
+                        std::to_string(pruned.deleted)
+                    );
+                }
+                else {
+                    dtn::Logger::warn("storage", "automatic prune failed");
+                }
+                next_prune = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(config.storage.prune_interval_seconds);
             }
 
-            sleep_interruptible(std::chrono::milliseconds(delay_ms));
+            // Short poll interval so newly submitted messages are picked up
+            // immediately even while future retries are scheduled. Per-message
+            // next_attempt_at enforces the real backoff.
+            sleep_interruptible(std::chrono::milliseconds(200));
         }
 
-        std::cout << "Arret demande, fermeture..." << std::endl;
+        dtn::Logger::info("main", "shutdown requested; stopping acquisition");
         acquisition.stop();
 
         if (acquisition_thread.joinable()) {
             acquisition_thread.join();
         }
+
+        // A final checkpoint happens in ~Storage(); pending rows were never
+        // deleted, so a restart resumes exactly where this process stopped.
+        const StorageStats final_stats = storage.stats();
+        dtn::Logger::info(
+            "main",
+            "stopped pending=" + std::to_string(final_stats.pending) +
+            " sent=" + std::to_string(final_stats.sent) +
+            " delivered=" + std::to_string(final_stats.delivered) +
+            " failed=" + std::to_string(final_stats.failed)
+        );
+        dtn::Logger::shutdown();
     }
     catch (const std::exception& e)
     {
-        std::cerr << "Erreur principale : "
-                  << e.what() << std::endl;
+        dtn::Logger::error(
+            "main",
+            std::string("fatal error: ") + e.what()
+        );
+        std::cerr << "Erreur principale : " << e.what() << std::endl;
+        dtn::Logger::shutdown();
         return 1;
     }
 

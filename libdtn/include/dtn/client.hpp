@@ -66,6 +66,7 @@ enum class MessageState {
     Unknown,
     Pending,
     Sent,
+    Delivered,
     Failed,
 };
 
@@ -102,6 +103,7 @@ struct Stats {
     long long total{0};
     long long pending{0};
     long long sent{0};
+    long long delivered{0};
     long long failed{0};
     long long retries{0};
 };

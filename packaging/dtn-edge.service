@@ -1,0 +1,52 @@
+[Unit]
+Description=DTN-Edge store-and-forward edge daemon
+Documentation=file:/etc/dtn-edge/config.yaml
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dtn-edge
+Group=dtn-edge
+# RuntimeDirectory creates /run/dtn-edge with the right ownership for the
+# Unix socket; StateDirectory creates /var/lib/dtn-edge for the SQLite spool.
+RuntimeDirectory=dtn-edge
+RuntimeDirectoryMode=0750
+StateDirectory=dtn-edge
+StateDirectoryMode=0750
+ConfigurationDirectory=dtn-edge
+UMask=0007
+
+ExecStart=/usr/bin/dtn_edge --config /etc/dtn-edge/config.yaml
+
+# SIGTERM lets the daemon stop acquisition, finish the current attempt, keep
+# every PENDING row, checkpoint SQLite, and exit cleanly.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=2s
+
+# Journald: the daemon writes structured lines to stderr.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dtn-edge
+
+# Hardening. The daemon only needs its runtime directory, its state directory,
+# and read access to certificates/configuration.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/dtn-edge /run/dtn-edge
+ReadOnlyPaths=/etc/dtn-edge
+
+[Install]
+WantedBy=multi-user.target

@@ -1,4 +1,5 @@
 #include "dtn_edge/http_manager.hpp"
+#include "dtn_edge/log.hpp"
 #include "dtn_edge/message_manager.hpp"
 
 #if __has_include(<curl/curl.h>)
@@ -8,15 +9,32 @@
 #else
 #include <curl/curl.h>
 #endif
+
 #include <cctype>
-#include <iostream>
+#include <mutex>
+#include <stdexcept>
+#include <utility>
 
 namespace {
 
-// Fonction callback utilisée par libcurl pour stocker le corps de la réponse HTTP
-size_t WriteCallback(void* contents, size_t size, size_t nmemb, std::string* userp) {
-    size_t total_size = size * nmemb;
-    userp->append(static_cast<char*>(contents), total_size);
+constexpr std::size_t kMaxResponseBytes = 1024 * 1024;
+
+struct ResponseBuffer {
+    std::string data;
+};
+
+// Fonction callback utilisée par libcurl pour stocker le corps de la réponse HTTP.
+// La taille est bornée : un pair hostile ne doit pas pouvoir faire grossir la
+// mémoire du daemon sans limite.
+size_t WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
+    const std::size_t total_size = size * nmemb;
+    auto* buffer = static_cast<ResponseBuffer*>(userp);
+
+    if (buffer->data.size() + total_size > kMaxResponseBytes) {
+        return 0;
+    }
+
+    buffer->data.append(static_cast<const char*>(contents), total_size);
     return total_size;
 }
 
@@ -64,6 +82,13 @@ bool json_string_field(const std::string& json,
     return false;
 }
 
+void global_init() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+    });
+}
+
 } // namespace
 
 HttpManager::HttpManager(
@@ -72,25 +97,54 @@ HttpManager::HttpManager(
     std::string endpoint,
     int timeout_seconds
 )
-    : host_(std::move(host)),
-      port_(port),
-      endpoint_(std::move(endpoint)),
-      timeout_seconds_(static_cast<long>(timeout_seconds)) {}
+{
+    config_.host = std::move(host);
+    config_.port = port;
+    config_.endpoint = std::move(endpoint);
+    config_.timeout_seconds = timeout_seconds;
+    config_.enabled = true;
+
+    if (config_.port < 1 || config_.port > 65535) {
+        throw std::invalid_argument("Port HTTP invalide");
+    }
+    if (config_.timeout_seconds <= 0) {
+        throw std::invalid_argument("Timeout HTTP invalide");
+    }
+}
+
+HttpManager::HttpManager(const dtn::HttpConfig& config)
+    : config_(config)
+{
+    if (config_.port < 1 || config_.port > 65535) {
+        throw std::invalid_argument("Port HTTP invalide");
+    }
+    if (config_.timeout_seconds <= 0) {
+        throw std::invalid_argument("Timeout HTTP invalide");
+    }
+    if (config_.endpoint.empty() || config_.endpoint.front() != '/') {
+        throw std::invalid_argument("Endpoint HTTP invalide");
+    }
+}
 
 bool HttpManager::send_and_wait_ack(const Message& message) {
+    global_init();
+
     CURL* curl = curl_easy_init();
     if (!curl) {
-        std::cerr << "[HTTP] Impossible d'initialiser libcurl.\n";
+        dtn::Logger::error("http", "cannot initialise libcurl");
         return false;
     }
 
-    // 1. Construire l'URL complète (ex: http://127.0.0.1:8000/messages)
-    std::string url = "http://" + host_ + ":" + std::to_string(port_) + endpoint_;
+    // 1. Construire l'URL complète.
+    const std::string scheme = config_.tls.enabled ? "https://" : "http://";
+    const std::string url =
+        scheme + config_.host + ":" + std::to_string(config_.port) +
+        config_.endpoint;
 
-    // 2. Sérialiser le message en JSON (utilise la fonction existante de MessageManager)
-    std::string json_body = MessageManager::to_json(message);
+    // 2. Sérialiser le message en JSON.
+    const std::string json_body = MessageManager::to_json(message);
 
-    std::string response_body;
+    ResponseBuffer response;
     long http_code = 0;
 
     // 3. Configurer les headers HTTP (JSON)
@@ -103,50 +157,96 @@ bool HttpManager::send_and_wait_ack(const Message& message) {
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POST, 1L);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_body.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(json_body.size()));
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE,
+                     static_cast<long>(json_body.size()));
 
     // Timeouts (connexion + transfert global) pour ne pas bloquer DTN-Edge
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, timeout_seconds_);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_seconds_);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT,
+                     static_cast<long>(config_.timeout_seconds));
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT,
+                     static_cast<long>(config_.timeout_seconds));
 
     // Éviter les signaux sur environnement multi-thread
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
-    // Récupérer la réponse
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response_body);
+    // Pas de redirection : un upstream ne doit pas détourner le message.
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 0L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    // libcurl >= 7.85.0: string form is not deprecated.
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS,
+                     static_cast<long>(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
 
-    // 5. Exécuter la requête HTTP
-    CURLcode res = curl_easy_perform(curl);
+    if (!config_.username.empty()) {
+        const std::string credentials =
+            config_.username + ":" + config_.password;
+        curl_easy_setopt(curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+        curl_easy_setopt(curl, CURLOPT_USERPWD, credentials.c_str());
+    }
+
+    if (config_.tls.enabled) {
+        // Verification is mandatory; the hostname check is configurable only
+        // for controlled environments with certificate pinning at another
+        // layer, never disabled implicitly.
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST,
+                         config_.tls.verify_hostname ? 2L : 0L);
+        if (!config_.tls.ca_file.empty()) {
+            curl_easy_setopt(curl, CURLOPT_CAINFO, config_.tls.ca_file.c_str());
+        }
+        if (!config_.tls.cert_file.empty()) {
+            curl_easy_setopt(curl, CURLOPT_SSLCERT,
+                             config_.tls.cert_file.c_str());
+            curl_easy_setopt(curl, CURLOPT_SSLKEY,
+                             config_.tls.key_file.c_str());
+        }
+    }
+
+    // 5. Récupérer la réponse
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+
+    // 6. Exécuter la requête HTTP
+    const CURLcode result = curl_easy_perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code);
 
     // Nettoyer les ressources cURL
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 
-    // 6. Vérifier les erreurs réseau / timeout
-    if (res != CURLE_OK) {
-        std::cerr << "[HTTP] Echec réseau/timeout : " << curl_easy_strerror(res) << "\n";
+    // 7. Vérifier les erreurs réseau / timeout
+    if (result != CURLE_OK) {
+        dtn::Logger::warn(
+            "http",
+            "request failed to " + config_.host + ":" +
+            std::to_string(config_.port) + ": " + curl_easy_strerror(result)
+        );
         return false;
     }
 
-    // 7. Vérifier le code de statut HTTP (200 OK ou 201 Created uniquement)
+    // 8. Vérifier le code de statut HTTP (200 OK ou 201 Created uniquement)
     if (http_code != 200 && http_code != 201) {
-        std::cerr << "[HTTP] Code HTTP refusé : " << http_code << "\n";
+        dtn::Logger::warn(
+            "http",
+            "upstream returned HTTP " + std::to_string(http_code)
+        );
         return false;
     }
 
-    // 8. Vérifier strictement le JSON de réponse : {"status":"ACK","id":"<id>"}
+    // 9. Vérifier strictement le JSON de réponse : {"status":"ACK","id":"<id>"}
     std::string status;
     std::string id;
 
-    if (json_string_field(response_body, "status", status) &&
+    if (json_string_field(response.data, "status", status) &&
         status == "ACK" &&
-        json_string_field(response_body, "id", id) &&
+        json_string_field(response.data, "id", id) &&
         id == message.id) {
         return true;
     }
 
-    std::cerr << "[HTTP] Réponse ACK invalide ou ID incorrect : " << response_body << "\n";
+    dtn::Logger::warn("http", "invalid ACK JSON or wrong message id");
     return false;
 }

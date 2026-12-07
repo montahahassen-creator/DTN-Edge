@@ -1,6 +1,11 @@
 
 #include "dtn_edge/message_manager.hpp"
 
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <random>
 #include <sstream>
 #include <iomanip>
@@ -12,23 +17,48 @@
 
 namespace {
 
-std::string make_id() {
-
-    // Générateur de nombres aléatoires
+// Identifiant :
+//   <random-process-nonce>-<pid>-<monotonic-ns>-<atomic-counter>
+//
+// - le nonce rend les redémarrages indépendants ;
+// - le pid distingue les processus qui démarreraient au même instant ;
+// - le compteur atomique garantit l'unicité entre threads dans un processus ;
+// - l'horloge monotone rend les collisions improbables même si deux processus
+//   démarrent au même instant.
+//
+// On ne dépend pas de <random_device> par appel (coûteux et non garanti
+// thread-safe sur certaines plateformes) : le générateur est initialisé une
+// seule fois.
+std::uint64_t make_nonce() {
     std::random_device rd;
-    std::mt19937_64 gen(rd());
+    std::mt19937_64 gen(
+        (static_cast<std::uint64_t>(rd()) << 32) ^
+        static_cast<std::uint64_t>(rd()) ^
+        static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count())
+    );
+    std::uniform_int_distribution<std::uint64_t> dist;
+    return dist(gen);
+}
 
-    // Distribution sur les nombres entiers non signés
-    std::uniform_int_distribution<unsigned long long> dist;
+const std::uint64_t kProcessNonce = make_nonce();
+std::atomic<std::uint64_t> g_counter{0};
 
-    // Flux utilisé pour construire l'identifiant
+std::string hex64(std::uint64_t value) {
     std::ostringstream out;
-
-    // Conversion des nombres en hexadecimal
-    out << std::hex << dist(gen) << dist(gen);
-
-    // Retourner l'identifiant généré
+    out << std::hex << std::setw(16) << std::setfill('0') << value;
     return out.str();
+}
+
+std::string make_id() {
+    const std::uint64_t counter = g_counter.fetch_add(1, std::memory_order_relaxed);
+    const std::uint64_t now = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::uint64_t pid = static_cast<std::uint64_t>(::getpid());
+
+    // 16+1+16+1+16+1+16 = 68 chars, well below the 256-byte id limit.
+    return hex64(kProcessNonce) + "-" + hex64(pid) + "-" + hex64(now) + "-" +
+           hex64(counter);
 }
 
 
