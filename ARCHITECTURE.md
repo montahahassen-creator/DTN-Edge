@@ -311,9 +311,7 @@ right ownership.
 | End to end | `tests/test_guarantees.py` — real daemon + fake upstream for all reliability guarantees |
 
 CI installs the real development libraries and runs `cmake`, the build, and the
-full `ctest` suite, plus an ASan/UBSan pass. QEMU/KVM validation is documented in
-[`docs/QEMU_TESTING.md`](docs/QEMU_TESTING.md); a three-guest run on 2026-12-08
-passed 33/33 scenario checks (see that document's last-execution section).
+full `ctest` suite, plus an ASan/UBSan pass.
 
 ---
 

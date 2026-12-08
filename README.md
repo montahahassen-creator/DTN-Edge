@@ -563,9 +563,8 @@ the whole `cd … && … && nohup …` list. Otherwise the remote subshell keeps
 SSH channel open and the harness appears to hang. The shipped `run-daemon.sh`
 does `exec </dev/null` for the same reason.
 
-See [`qemu/README.md`](qemu/README.md) and
-[`docs/QEMU_TESTING.md`](docs/QEMU_TESTING.md) for the full procedure and manual
-checks.
+The procedure above can be reproduced by hand on any KVM-capable host with the
+packages listed under prerequisites.
 
 ---
 
@@ -712,8 +711,6 @@ DOCUMENTATION.md            full libdtn API reference
 FEATURES.md                 engineering features and correctness guarantees
 etc/dtn-edge/               example daemon configuration
 packaging/                  systemd unit
-qemu/                       two-VM QEMU/KVM end-to-end harness and fixtures
-docs/QEMU_TESTING.md        two-VM QEMU/KVM validation procedure
 include/dtn_edge/           daemon headers
 src/                        daemon sources
 libdtn/                     client library + example + tests

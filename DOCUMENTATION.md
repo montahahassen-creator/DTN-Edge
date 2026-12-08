@@ -1069,7 +1069,6 @@ for (int attempt = 0; attempt < 3; ++attempt) {
 - [`libdtn/README.md`](libdtn/README.md) — overview, build, and integration guide
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — daemon modules, concurrency, and lifecycle
 - [`FEATURES.md`](FEATURES.md) — engineering features and correctness guarantees
-- [`docs/QEMU_TESTING.md`](docs/QEMU_TESTING.md) — two-VM QEMU/KVM end-to-end procedure
 - `libdtn/include/dtn/client.hpp` — the annotated public header
 - `libdtn/examples/send.cpp` — a minimal runnable example
 - `libdtn/tests/client_test.cpp` — executable specification of every behaviour above

@@ -33,7 +33,6 @@ and configuration, see [`README.md`](README.md).
 | End-to-end guarantee suite | Implemented | 12 real-daemon tests, no mocks |
 | Sanitizer CI (ASan/UBSan) | Implemented | `.github/workflows/ci.yml` |
 | Reproducible evaluation harness | Implemented | `scripts/experiment.py` → CSV → SVG |
-| QEMU/KVM three-node validation | Implemented and executed | 33/33 scenario checks passed on 3 Ubuntu 24.04 guests; `qemu/`, `docs/QEMU_TESTING.md` |
 | Honest, documented limitations | Implemented | `README.md` limitations section |
 
 > The project states its delivery contract precisely as **at-least-once**. It
@@ -405,15 +404,12 @@ evaluation section reproducible from raw data rather than screenshots.
   state machine, lifecycle, security, testing strategy.
 - `DOCUMENTATION.md` — complete `libdtn` API reference.
 - `libdtn/README.md` — integration guide and build instructions.
-- `docs/QEMU_TESTING.md` — two-VM QEMU/KVM end-to-end validation procedure.
 - This file — the engineering rationale and correctness evidence.
 
 The documentation distinguishes **implemented**, **tested**, and **unverified**
 features. For example, TLS is implemented and structurally covered but not
-validated against public endpoints in CI. QEMU/KVM validation was executed on a
-KVM-capable host and is recorded in `docs/QEMU_TESTING.md`; it is not part of
-CI. Explicitly recording what the system does *not* prove is part of being
-production-minded.
+validated against public endpoints in CI. Explicitly recording what the system
+does *not* prove is part of being production-minded.
 
 ---
 
@@ -432,9 +428,6 @@ Being precise about non-goals protects the project from overclaiming:
 - **Single forwarder.** Messages are attempted sequentially; per-message
   scheduling prevents starvation, but there is no parallel attempt fan-out.
 - **MQTT uses one connection per message**, not a persistent session.
-- **QEMU/KVM validation is an external, host-dependent step**: it passed on a
-  KVM host on 2026-12-08, but it is not part of CI and must be re-run after
-  daemon changes rather than assumed.
 - **The YAML parser is a subset** of YAML, not a general implementation.
 
 These are the natural next engineering milestones; naming them is deliberate.
@@ -488,10 +481,6 @@ ASAN_OPTIONS=detect_leaks=0 ctest --test-dir build-san --output-on-failure
 python3 scripts/experiment.py --daemon build/dtn_edge \
     --messages 50 --outage 5 --rate 20 --csv metrics.csv
 ```
-
-For QEMU/KVM validation, follow [`docs/QEMU_TESTING.md`](docs/QEMU_TESTING.md).
-The recorded 2026-12-08 run passed 33/33 checks across three guests; re-run the
-procedure after daemon changes before making a new claim.
 
 If all of the above passes, the core reliability claims in this document are
 reproduced on that machine.
