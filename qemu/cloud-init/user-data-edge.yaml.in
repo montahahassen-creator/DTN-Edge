@@ -1,0 +1,43 @@
+#cloud-config
+# Edge-node cloud-init for the DTN-Edge two-VM QEMU test.
+# __HOSTNAME__ and __SSH_PUBKEY__ are substituted by create-vms.sh.
+hostname: __HOSTNAME__
+manage_etc_hosts: true
+timezone: UTC
+ssh_pwauth: false
+disable_root: true
+
+users:
+  - name: dtn
+    gecos: DTN test user
+    groups: [adm, sudo]
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - __SSH_PUBKEY__
+
+package_update: true
+package_upgrade: false
+packages:
+  - build-essential
+  - cmake
+  - git
+  - pkg-config
+  - libsqlite3-dev
+  - libcurl4-openssl-dev
+  - libssl-dev
+  - python3
+  - python3-pip
+  - rsync
+  - curl
+  - sqlite3
+  - jq
+  - iptables
+  - ca-certificates
+
+runcmd:
+  - [systemctl, enable, --now, ssh]
+  - [sh, -c, "systemctl disable --now ufw 2>/dev/null || true"]
+
+final_message: "DTN-Edge edge node ready"

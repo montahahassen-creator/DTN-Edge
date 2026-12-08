@@ -28,3 +28,6 @@ __pycache__/
 # Evaluation outputs (regenerate with scripts/metrics.py / experiment.py)
 /metrics.csv
 /metrics.svg
+
+# QEMU harness scratch space (keys, seeds, evidence)
+qemu/.work/

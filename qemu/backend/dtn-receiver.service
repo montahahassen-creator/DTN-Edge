@@ -1,0 +1,19 @@
+[Unit]
+Description=DTN-Edge test HTTP receiver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dtn
+Group=dtn
+WorkingDirectory=/home/dtn/dtn-backend
+ExecStart=/usr/bin/python3 /home/dtn/dtn-backend/receiver.py --host 0.0.0.0 --port 8080
+Restart=no
+# Append so the scenarios can truncate the file before each test.
+StandardOutput=append:/home/dtn/dtn-backend/receiver.log
+StandardError=append:/home/dtn/dtn-backend/receiver.log
+SyslogIdentifier=dtn-receiver
+
+[Install]
+WantedBy=multi-user.target

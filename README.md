@@ -400,6 +400,173 @@ libssl-dev python3`, validates the example config, then builds and runs the
 whole suite on a clean Ubuntu runner, plus a second pass under AddressSanitizer
 and UndefinedBehaviorSanitizer (`-DDTN_SANITIZE=address,undefined`).
 
+### Two-VM QEMU/KVM end-to-end test
+
+The suite above runs on the build host with embedded fake upstreams. The
+`qemu/` harness goes further: it boots a real **edge** VM and a real **backend**
+VM on libvirt's `default` NAT network, builds the daemon inside the edge guest,
+and exercises delivery over an actual network. Everything is driven by scripts;
+no manual VM setup is required.
+
+**Validation result (2026-12-08):** three Ubuntu 24.04 x86_64 guests
+(`dtn-edge-01`, `dtn-backend-01`, `dtn-edge-02`) ran the full harness. In-guest
+builds passed `9/9` CTest and `12/12` guarantee tests on both edge nodes, the
+ASan/UBSan suite passed `9/9`, and `33/33` scenario checks passed with zero
+failures. Evidence: `qemu/.work/evidence/20261208-015244/`.
+
+| Node | Address | Role |
+| --- | --- | --- |
+| `dtn-edge-01` | `192.168.122.101` | runs `dtn_edge`; local apps submit over the Unix socket |
+| `dtn-backend-01` | `192.168.122.102` | HTTP receiver on `:8080`, Mosquitto on `:1883` |
+| `dtn-edge-02` | `192.168.122.103` | optional second edge node with its own spool |
+
+No `sudo` is needed to run the VMs: libvirt group access is enough. Installing the
+host packages does require `sudo`.
+
+#### Prerequisites (once)
+
+```sh
+sudo apt install -y qemu-system-x86 qemu-utils virt-manager \
+    libvirt-daemon-system libvirt-clients xorriso openssh-client rsync python3
+
+# The invoking user must be in the libvirt group (re-login after adding it).
+groups | grep -q libvirt && echo "libvirt ok"
+
+# KVM and the default NAT network must be available.
+test -r /dev/kvm && echo "KVM ok"
+virsh net-info default | grep -E 'Active|Autostart'
+```
+
+#### Run
+
+From the repository root:
+
+```sh
+# 1. Create the base/overlay disks, cloud-init seeds and two VMs.
+#    First boot installs compilers/libs, so allow ~2-4 minutes.
+qemu/scripts/create-vms.sh
+
+# 2. Sync this tree into the edge VM, build, run CTest + the 12 guarantee
+#    tests, build ASan/UBSan, install the backend fixtures, render configs.
+qemu/scripts/deploy.sh
+
+# 3. Run the scenarios and collect evidence. Exits non-zero on any failure.
+qemu/scripts/run-scenarios.sh
+```
+
+A successful run ends with a summary like:
+
+```text
+[..] PASS: normal HTTP: 5 HTTP messages reached SENT
+...
+[..] scenarios passed: 25, failed: 0
+[..] evidence: /home/ahmed/DTN-Edge/qemu/.work/evidence/<timestamp>
+```
+
+`run-scenarios.sh` exits non-zero if any assertion fails, so `echo $?` is a
+quick check.
+
+#### What it tests
+
+1. normal HTTP delivery (`PENDING -> SENT` only after a valid ACK);
+2. backend outage → pending/retry with backoff → recovery;
+3. `SIGTERM` restart, socket removal, pending-row recovery, and no re-send of
+   already-`SENT` messages;
+4. `iptables` network cut and recovery;
+5. MQTT QoS 1 delivery (`PUBACK`);
+6. transport fallback in both directions (MQTT down → HTTP, HTTP down → MQTT);
+7. the full CTest suite under ASan/UBSan in the edge VM;
+8. optionally, a second edge node delivering to the same backend.
+
+#### Inspect the evidence
+
+Each run gets its own directory:
+
+```sh
+ls -R qemu/.work/evidence/<timestamp>
+cat qemu/.work/evidence/<timestamp>/scenarios.log
+cat qemu/.work/evidence/<timestamp>/spool-*.txt
+cat qemu/.work/evidence/<timestamp>/messages-*.txt
+tail -n 40 qemu/.work/evidence/<timestamp>/daemon-*.log
+```
+
+Build and sanitizer logs are written one level up as
+`build-192.168.122.101.log` and `sanitizers-192.168.122.101.log`. The
+daemon logs, spool snapshots, message rows, receiver/MQTT logs, `virsh` state and
+the PASS/FAIL summary all live under `qemu/.work/evidence/`.
+
+#### Try a message by hand
+
+```sh
+ssh -i qemu/.work/id_ed25519 dtn@192.168.122.101
+cd ~/DTN-Edge
+
+# Terminal 1: run the daemon with the HTTP scenario config
+./build/dtn_edge --config ~/dtn-http.yaml
+
+# Terminal 2
+python3 qemu/edge/dtnctl.py --socket ~/run/dtn.sock submit --id manual-1 --payload hello
+python3 qemu/edge/dtnctl.py --socket ~/run/dtn.sock status --id manual-1
+python3 qemu/edge/dtnctl.py --socket ~/run/dtn.sock stats
+```
+
+The backend side:
+
+```sh
+ssh -i qemu/.work/id_ed25519 dtn@192.168.122.102
+sudo systemctl status dtn-receiver --no-pager
+tail -n 20 ~/dtn-backend/receiver.log
+```
+
+The HTTP fixture follows the daemon's real contract: a delivery is accepted only
+when the response is `200`/`201` with exactly
+`{"status":"ACK","id":"<same id>"}`. Anything else leaves the row `PENDING` and
+retries forever. MQTT success is a matching QoS 1 `PUBACK`; TCP expects
+`ACK <id>`. The rendered configs disable TLS for the isolated NAT test; that is a
+fixture choice, not a production default.
+
+#### Optional third edge node
+
+```sh
+DTN_WITH_SECOND_EDGE=1 qemu/scripts/create-vms.sh
+DTN_WITH_SECOND_EDGE=1 qemu/scripts/deploy.sh
+DTN_WITH_SECOND_EDGE=1 qemu/scripts/run-scenarios.sh
+```
+
+This adds `dtn-edge-02` at `192.168.122.103` with its own SQLite spool.
+
+#### Clean up / start over
+
+```sh
+# Remove domains and overlay/seed volumes; keeps the 600 MB base image.
+qemu/scripts/teardown.sh
+
+# Also remove the base image.
+DTN_QEMU_REMOVE_BASE=1 qemu/scripts/teardown.sh
+```
+
+`create-vms.sh` and `deploy.sh` are idempotent, so you can re-run them instead of
+tearing down.
+
+#### Troubleshooting
+
+```sh
+virsh list --all
+virsh console dtn-edge-01          # Ctrl-] to leave
+ssh -i qemu/.work/id_ed25519 dtn@192.168.122.101 \
+  'cloud-init status; tail -n 50 ~/daemon.log'
+```
+
+When backgrounding a process over SSH, redirect stdin as well as stdout/stderr
+(`... >/dev/null 2>&1 </dev/null &`) and background only the final command, not
+the whole `cd … && … && nohup …` list. Otherwise the remote subshell keeps the
+SSH channel open and the harness appears to hang. The shipped `run-daemon.sh`
+does `exec </dev/null` for the same reason.
+
+See [`qemu/README.md`](qemu/README.md) and
+[`docs/QEMU_TESTING.md`](docs/QEMU_TESTING.md) for the full procedure and manual
+checks.
+
 ---
 
 ## Evaluation (for the report)
@@ -545,7 +712,8 @@ DOCUMENTATION.md            full libdtn API reference
 FEATURES.md                 engineering features and correctness guarantees
 etc/dtn-edge/               example daemon configuration
 packaging/                  systemd unit
-docs/QEMU_TESTING.md        end-to-end QEMU validation procedure (not yet run)
+qemu/                       two-VM QEMU/KVM end-to-end harness and fixtures
+docs/QEMU_TESTING.md        two-VM QEMU/KVM validation procedure
 include/dtn_edge/           daemon headers
 src/                        daemon sources
 libdtn/                     client library + example + tests
